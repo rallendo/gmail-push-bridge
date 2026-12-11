@@ -34,17 +34,19 @@ Run the pre-release test suite and release build verification:
 ```
 *(Or run `swift test` directly.)*
 
-Package the `.app` bundle:
+Package and install the `.app` bundle to `/Applications` (recommended so you can launch it from Applications or Spotlight and enable "Start automatically at login"):
 ```zsh
-./scripts/build-app.sh
+./scripts/build-app.sh --install
 ```
-This builds the release binary and packages `dist/GmailPushBridge.app`.
+
+*(Or build only into `dist/GmailPushBridge.app` with `./scripts/build-app.sh`.)*
 
 ### 2. Launch the App
+Open **Gmail Push Bridge** from **Applications** or Spotlight, or run:
 ```zsh
-open dist/GmailPushBridge.app
+open /Applications/GmailPushBridge.app
 ```
-*(Optional: drag `dist/GmailPushBridge.app` to `/Applications` first so its path never changes if you enable "Start automatically at login".)*
+*(If you built without `--install`, run `open dist/GmailPushBridge.app`.)*
 
 ### 3. Authenticate with Gmail (Choose Either Method)
 
