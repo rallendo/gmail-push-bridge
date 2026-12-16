@@ -773,6 +773,139 @@ final class TasksSyncEngineTests: XCTestCase {
         XCTAssertNotNil(state.records["list-1::t1"])
         XCTAssertNil(state.records["list-2::t2"])
     }
+
+    // MARK: - 12. Auth & Configuration Error Propagation
+
+    func testAuthAndConfigErrorsFromFetchTaskListsPropagateWithoutDeletingTrackedReminders() async throws {
+        let google = MockGoogleTasksAPI()
+        google.setLists([GoogleTaskList(id: "list-1", title: "Personal")])
+        google.setTasks([GoogleTask(id: "t1", title: "Keep safe", status: "needsAction")], forList: "list-1")
+
+        let reminders = MockAppleRemindersBridge()
+        let store = makeTempStore()
+        let engine = TasksSyncEngine(googleClient: google, remindersBridge: reminders, store: store)
+        let config = TasksSyncConfiguration(
+            accountEmail: "user@gmail.com",
+            targetRemindersListIdentifier: "",
+            targetRemindersListName: ""
+        )
+
+        _ = try await engine.runSync(config: config)
+        XCTAssertEqual(reminders.allReminders().count, 1)
+
+        let authErrors: [GoogleTasksError] = [
+            .unauthorized("Token expired"),
+            .insufficientScope("Missing tasks scope"),
+            .apiNotEnabled("Tasks API disabled")
+        ]
+
+        for expectedError in authErrors {
+            google.setFetchListsError(expectedError)
+            do {
+                _ = try await engine.runSync(config: config)
+                XCTFail("Expected \(expectedError) to propagate from fetchTaskLists")
+            } catch let error as GoogleTasksError {
+                XCTAssertEqual(error, expectedError)
+            }
+
+            XCTAssertEqual(reminders.allReminders().map(\.title), ["Keep safe"])
+            let state = await store.loadAccountState(for: "user@gmail.com")
+            XCTAssertNotNil(state.records["list-1::t1"])
+        }
+    }
+
+    func testAuthAndConfigErrorsMidPassFromFetchTasksPropagateAndPreserveEarlierListProgress() async throws {
+        let authErrors: [GoogleTasksError] = [
+            .unauthorized("Token expired mid-pass"),
+            .insufficientScope("Missing tasks scope mid-pass"),
+            .apiNotEnabled("Tasks API disabled mid-pass")
+        ]
+
+        for (index, expectedError) in authErrors.enumerated() {
+            let google = MockGoogleTasksAPI()
+            google.setLists([
+                GoogleTaskList(id: "list-a", title: "List A"),
+                GoogleTaskList(id: "list-b", title: "List B")
+            ])
+            google.setTasks([
+                GoogleTask(id: "t-a1", title: "Task A1", status: "needsAction")
+            ], forList: "list-a")
+            google.setTasks([
+                GoogleTask(id: "t-b1", title: "Task B1", status: "needsAction")
+            ], forList: "list-b")
+
+            let reminders = MockAppleRemindersBridge()
+            let store = makeTempStore()
+            let engine = TasksSyncEngine(googleClient: google, remindersBridge: reminders, store: store)
+            let config = TasksSyncConfiguration(
+                accountEmail: "user-\(index)@gmail.com",
+                targetRemindersListIdentifier: "",
+                targetRemindersListName: ""
+            )
+
+            let initial = try await engine.runSync(config: config)
+            XCTAssertEqual(initial.createdCount, 2)
+
+            // List A adds a new task while List B fails with an auth/configuration error
+            google.setTasks([
+                GoogleTask(id: "t-a1", title: "Task A1", status: "needsAction"),
+                GoogleTask(id: "t-a2", title: "Task A2", status: "needsAction")
+            ], forList: "list-a")
+            google.setFetchError(expectedError, forList: "list-b")
+
+            do {
+                _ = try await engine.runSync(config: config)
+                XCTFail("Expected \(expectedError) to propagate from fetchTasks(inList:)")
+            } catch let error as GoogleTasksError {
+                XCTAssertEqual(error, expectedError)
+            }
+
+            // Tracked reminders remain intact and List A's newly created reminder & record are persisted
+            XCTAssertEqual(Set(reminders.allReminders().map(\.title)), ["Task A1", "Task A2", "Task B1"])
+            let partialState = await store.loadAccountState(for: config.accountEmail)
+            XCTAssertNotNil(partialState.records["list-a::t-a1"])
+            XCTAssertNotNil(partialState.records["list-a::t-a2"])
+            XCTAssertNotNil(partialState.records["list-b::t-b1"])
+
+            // Recovery pass must not duplicate Task A2
+            google.setFetchError(nil, forList: "list-b")
+            let recovery = try await engine.runSync(config: config)
+            XCTAssertEqual(recovery.createdCount, 0)
+            XCTAssertEqual(recovery.trackedCount, 3)
+            XCTAssertEqual(reminders.allReminders().count, 3)
+        }
+    }
+
+    func testAppleRemindersNotAuthorizedPropagatesWithoutDeletingTrackedReminders() async throws {
+        let google = MockGoogleTasksAPI()
+        google.setLists([GoogleTaskList(id: "list-1", title: "Personal")])
+        google.setTasks([GoogleTask(id: "t1", title: "Protected task", status: "needsAction")], forList: "list-1")
+
+        let reminders = MockAppleRemindersBridge()
+        let store = makeTempStore()
+        let engine = TasksSyncEngine(googleClient: google, remindersBridge: reminders, store: store)
+        let config = TasksSyncConfiguration(
+            accountEmail: "user@gmail.com",
+            targetRemindersListIdentifier: "",
+            targetRemindersListName: ""
+        )
+
+        _ = try await engine.runSync(config: config)
+        XCTAssertEqual(reminders.allReminders().count, 1)
+
+        reminders.setAuthorizationState(.denied)
+        do {
+            _ = try await engine.runSync(config: config)
+            XCTFail("Expected AppleRemindersError.notAuthorized")
+        } catch let error as AppleRemindersError {
+            XCTAssertEqual(error, .notAuthorized)
+        }
+
+        reminders.setAuthorizationState(.authorized)
+        XCTAssertEqual(reminders.allReminders().map(\.title), ["Protected task"])
+        let state = await store.loadAccountState(for: "user@gmail.com")
+        XCTAssertNotNil(state.records["list-1::t1"])
+    }
 }
 
 // MARK: - Test Doubles
@@ -859,6 +992,12 @@ private final class MockGoogleTasksAPI: GoogleTasksAPI, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         fetchErrorsByListId[listId] = error
+    }
+
+    func setFetchListsError(_ error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        fetchListsError = error
     }
 
     func fetchTaskLists() async throws -> [GoogleTaskList] {
@@ -1037,6 +1176,12 @@ private final class MockAppleRemindersBridge: AppleRemindersProviding, @unchecke
                 completionDate: existing.completionDate,
                 dueDateComponents: existing.dueDateComponents
             )
+        }
+    }
+
+    func setAuthorizationState(_ state: RemindersAuthorizationState) {
+        lock.withLock {
+            authState = state
         }
     }
 

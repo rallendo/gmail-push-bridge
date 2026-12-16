@@ -213,6 +213,8 @@ actor TasksSyncEngine {
                     rawTasks = try await googleClient.fetchTasks(inList: list.id)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let error as GoogleTasksError where error.isAuthOrConfigurationError {
+                    throw error
                 } catch {
                     failedListIDs.insert(list.id)
                     context.listErrors.append(Self.formatListError(list: list, error: error))
