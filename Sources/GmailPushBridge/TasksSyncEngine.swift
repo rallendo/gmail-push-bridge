@@ -53,9 +53,15 @@ struct TasksSyncConfiguration: Equatable, Sendable {
 /// Serializes and reconciles Google Tasks into Apple Reminders with bidirectional
 /// completion sync, tombstone tracking, and per-list failure isolation.
 actor TasksSyncEngine {
+    private struct PendingSyncWaiter {
+        let continuation: CheckedContinuation<TasksSyncPassResult, Error>
+        let shouldCommit: (@Sendable () -> Bool)?
+    }
+
     private struct PendingSyncBatch {
         var config: TasksSyncConfiguration
-        var waiters: [CheckedContinuation<TasksSyncPassResult, Error>]
+        var shouldCommit: (@Sendable () -> Bool)?
+        var waiters: [PendingSyncWaiter]
     }
 
     private struct PassContext {
@@ -122,10 +128,15 @@ actor TasksSyncEngine {
 
     /// Runs a serialized sync pass. Overlapping calls while a pass is in flight
     /// coalesce into at most one queued follow-up pass executed sequentially.
-    func runSync(config: TasksSyncConfiguration) async throws -> TasksSyncPassResult {
+    func runSync(
+        config: TasksSyncConfiguration,
+        shouldCommit: (@Sendable () -> Bool)? = nil
+    ) async throws -> TasksSyncPassResult {
+        try Self.ensureCanCommit(shouldCommit)
+
         if isSyncRunning {
             return try await withCheckedThrowingContinuation { continuation in
-                enqueuePendingSync(config: config, continuation: continuation)
+                enqueuePendingSync(config: config, shouldCommit: shouldCommit, continuation: continuation)
             }
         }
 
@@ -133,7 +144,7 @@ actor TasksSyncEngine {
 
         let outcome: Result<TasksSyncPassResult, Error>
         do {
-            let result = try await executeSyncPass(config: config)
+            let result = try await executeSyncPass(config: config, shouldCommit: shouldCommit)
             outcome = .success(result)
         } catch {
             outcome = .failure(error)
@@ -153,14 +164,17 @@ actor TasksSyncEngine {
 
     private func enqueuePendingSync(
         config: TasksSyncConfiguration,
+        shouldCommit: (@Sendable () -> Bool)?,
         continuation: CheckedContinuation<TasksSyncPassResult, Error>
     ) {
+        let waiter = PendingSyncWaiter(continuation: continuation, shouldCommit: shouldCommit)
         if var existing = pendingBatch {
             existing.config = config
-            existing.waiters.append(continuation)
+            existing.shouldCommit = shouldCommit
+            existing.waiters.append(waiter)
             pendingBatch = existing
         } else {
-            pendingBatch = PendingSyncBatch(config: config, waiters: [continuation])
+            pendingBatch = PendingSyncBatch(config: config, shouldCommit: shouldCommit, waiters: [waiter])
         }
     }
 
@@ -168,15 +182,23 @@ actor TasksSyncEngine {
         var currentBatch: PendingSyncBatch? = initialBatch
         while let batch = currentBatch {
             let outcome: Result<TasksSyncPassResult, Error>
-            do {
-                let result = try await executeSyncPass(config: batch.config)
-                outcome = .success(result)
-            } catch {
-                outcome = .failure(error)
+            if let shouldCommit = batch.shouldCommit, !shouldCommit() {
+                outcome = .failure(CancellationError())
+            } else {
+                do {
+                    let result = try await executeSyncPass(config: batch.config, shouldCommit: batch.shouldCommit)
+                    outcome = .success(result)
+                } catch {
+                    outcome = .failure(error)
+                }
             }
 
             for waiter in batch.waiters {
-                waiter.resume(with: outcome)
+                if let waiterShouldCommit = waiter.shouldCommit, !waiterShouldCommit() {
+                    waiter.continuation.resume(throwing: CancellationError())
+                } else {
+                    waiter.continuation.resume(with: outcome)
+                }
             }
 
             currentBatch = pendingBatch
@@ -185,7 +207,14 @@ actor TasksSyncEngine {
         isSyncRunning = false
     }
 
-    private func executeSyncPass(config: TasksSyncConfiguration) async throws -> TasksSyncPassResult {
+    private func executeSyncPass(
+        config: TasksSyncConfiguration,
+        shouldCommit: (@Sendable () -> Bool)? = nil
+    ) async throws -> TasksSyncPassResult {
+        try Self.ensureCanCommit(shouldCommit)
+
+        let passEpoch = await store.currentResetEpoch(for: config.accountEmail)
+
         // Pre-pass target calendar validation before reading or mutating any records.
         let targetCalendarId = try remindersBridge.resolveTargetCalendarIdentifier(
             configuredIdentifier: config.targetRemindersListIdentifier,
@@ -193,6 +222,8 @@ actor TasksSyncEngine {
         )
 
         let lists = try await googleClient.fetchTaskLists()
+        try Self.ensureCanCommit(shouldCommit)
+
         let initialState = await store.loadAccountState(for: config.accountEmail)
 
         var context = PassContext(
@@ -206,6 +237,7 @@ actor TasksSyncEngine {
             var failedListIDs = Set<String>()
 
             for list in lists {
+                try Self.ensureCanCommit(shouldCommit)
                 fetchedListIDs.insert(list.id)
 
                 let rawTasks: [GoogleTask]
@@ -221,7 +253,14 @@ actor TasksSyncEngine {
                     continue
                 }
 
-                try await reconcileList(list: list, rawTasks: rawTasks, context: &context)
+                try Self.ensureCanCommit(shouldCommit)
+
+                try await reconcileList(
+                    list: list,
+                    rawTasks: rawTasks,
+                    context: &context,
+                    shouldCommit: shouldCommit
+                )
             }
 
             // Prune records belonging to Google Task lists that no longer exist.
@@ -231,6 +270,7 @@ actor TasksSyncEngine {
                     : nil
             }
             for key in deletedListKeys {
+                try Self.ensureCanCommit(shouldCommit)
                 if let record = context.state.records[key] {
                     try await removeTrackedReminderAndPruneRecord(
                         key: key,
@@ -241,18 +281,28 @@ actor TasksSyncEngine {
                 }
             }
         } catch {
-            if context.stateModified {
-                try? await store.saveAccountState(context.state, for: config.accountEmail)
+            if context.stateModified && (shouldCommit?() ?? true) {
+                try? await store.saveAccountState(
+                    context.state,
+                    for: config.accountEmail,
+                    expectedResetEpoch: passEpoch
+                )
             }
             throw error
         }
+
+        try Self.ensureCanCommit(shouldCommit)
 
         if context.listErrors.isEmpty {
             context.state.lastSuccessfulSyncAt = context.passTimestamp
         }
 
         if context.stateModified || context.listErrors.isEmpty {
-            try await store.saveAccountState(context.state, for: config.accountEmail)
+            try await store.saveAccountState(
+                context.state,
+                for: config.accountEmail,
+                expectedResetEpoch: passEpoch
+            )
         }
 
         let trackedCount = context.state.records.values.filter { !$0.isDeletedInReminders }.count
@@ -272,7 +322,8 @@ actor TasksSyncEngine {
     private func reconcileList(
         list: GoogleTaskList,
         rawTasks: [GoogleTask],
-        context: inout PassContext
+        context: inout PassContext,
+        shouldCommit: (@Sendable () -> Bool)?
     ) async throws {
         var uniqueTasks: [GoogleTask] = []
         var fetchedTaskById: [String: GoogleTask] = [:]
@@ -291,6 +342,7 @@ actor TasksSyncEngine {
         }
 
         for task in uniqueTasks {
+            try Self.ensureCanCommit(shouldCommit)
             let key = "\(list.id)::\(task.id)"
             let existingRecord = context.state.records[key]
 
@@ -351,6 +403,7 @@ actor TasksSyncEngine {
                 : nil
         }
         for key in absentKeys {
+            try Self.ensureCanCommit(shouldCommit)
             if let record = context.state.records[key] {
                 try await removeTrackedReminderAndPruneRecord(
                     key: key,
@@ -671,6 +724,12 @@ actor TasksSyncEngine {
 
         context.state.records.removeValue(forKey: key)
         context.stateModified = true
+    }
+
+    private static func ensureCanCommit(_ shouldCommit: (@Sendable () -> Bool)?) throws {
+        if let shouldCommit, !shouldCommit() {
+            throw CancellationError()
+        }
     }
 
     private static func formatListError(list: GoogleTaskList, error: Error) -> String {

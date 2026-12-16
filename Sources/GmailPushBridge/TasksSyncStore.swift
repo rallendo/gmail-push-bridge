@@ -37,6 +37,7 @@ struct TasksSyncStateFile: Codable, Equatable, Sendable {
 
 actor TasksSyncStore {
     private let fileURL: URL
+    private var accountResetEpochs: [String: UInt64] = [:]
 
     static func defaultFileURL() -> URL {
         let appSupportURL = FileManager.default.urls(
@@ -55,6 +56,14 @@ actor TasksSyncStore {
         self.fileURL = fileURL
     }
 
+    func currentResetEpoch(for email: String) -> UInt64 {
+        let normalizedEmail = Self.normalizeEmail(email)
+        guard !normalizedEmail.isEmpty else {
+            return 0
+        }
+        return accountResetEpochs[normalizedEmail, default: 0]
+    }
+
     func loadAccountState(for email: String) -> AccountTasksSyncState {
         let normalizedEmail = Self.normalizeEmail(email)
         guard !normalizedEmail.isEmpty else {
@@ -64,9 +73,16 @@ actor TasksSyncStore {
         return stateFile.accounts[normalizedEmail] ?? AccountTasksSyncState()
     }
 
-    func saveAccountState(_ state: AccountTasksSyncState, for email: String) throws {
+    func saveAccountState(
+        _ state: AccountTasksSyncState,
+        for email: String,
+        expectedResetEpoch: UInt64? = nil
+    ) throws {
         let normalizedEmail = Self.normalizeEmail(email)
         guard !normalizedEmail.isEmpty else {
+            return
+        }
+        if let expectedResetEpoch, accountResetEpochs[normalizedEmail, default: 0] != expectedResetEpoch {
             return
         }
         var stateFile = loadStateFile()
@@ -79,6 +95,7 @@ actor TasksSyncStore {
         guard !normalizedEmail.isEmpty else {
             return
         }
+        accountResetEpochs[normalizedEmail, default: 0] &+= 1
         var stateFile = loadStateFile()
         let removed = stateFile.accounts.removeValue(forKey: normalizedEmail)
         if removed != nil || FileManager.default.fileExists(atPath: fileURL.path) {

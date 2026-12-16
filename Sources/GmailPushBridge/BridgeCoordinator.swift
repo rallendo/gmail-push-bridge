@@ -48,6 +48,10 @@ final class BridgeCoordinator: ObservableObject {
 
     private(set) var isTasksPollingActive: Bool = false
     private(set) var activeTasksSyncPollIntervalMinutes: Int?
+    var hasActiveTasksSyncPass: Bool { !activeSyncPassesByGeneration.isEmpty }
+    var queuedTasksSyncFollowUpCount: Int {
+        get async { await tasksSyncEngine.queuedFollowUpCount }
+    }
 
     private static let minReadArchiveDebounceSeconds: Double = 5.0
     private static let syncEchoCooldownSeconds: TimeInterval = 15.0
@@ -75,6 +79,23 @@ final class BridgeCoordinator: ObservableObject {
         }
     }
 
+    private final class TasksSyncGenerationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int = 0
+
+        var current: Int {
+            lock.withLock { value }
+        }
+
+        @discardableResult
+        func increment() -> Int {
+            lock.withLock {
+                value += 1
+                return value
+            }
+        }
+    }
+
     private let enableBackgroundMonitors: Bool
     private let usesInjectedRemindersBridge: Bool
     private let isMailRunningProvider: @Sendable () -> Bool
@@ -95,9 +116,25 @@ final class BridgeCoordinator: ObservableObject {
     private var tasksPollTask: Task<Void, Never>?
     private var remindersChangeDebounceTask: Task<Void, Never>?
     private var tasksDelayedSyncTask: Task<Void, Never>?
-    private var activeSyncPassCount: Int = 0
+    private var manualTasksSyncTask: Task<Void, Never>?
+    private var manualTasksSyncToken: UUID?
+    private var pendingTasksResetTask: Task<Void, Never>?
+    private var pendingTasksResetToken: UUID?
+    private var tasksSyncGeneration: Int = 0
+    private let tasksSyncGenerationBox = TasksSyncGenerationBox()
+    private var activeSyncPassesByGeneration: [Int: Int] = [:]
+    private var isObservingRemindersChanges: Bool = false
+    private var activeTasksAccountEmail: String
     private var stickyTasksFailure: StickyTasksFailure?
     private var wasTasksSyncEnabled: Bool
+
+    private var hasActiveCurrentGenerationSyncPass: Bool {
+        (activeSyncPassesByGeneration[tasksSyncGeneration] ?? 0) > 0
+    }
+
+    private static func normalizedEmail(_ email: String) -> String {
+        email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 
     static func makeGoogleTasksClient(
         settings: AppSettings,
@@ -140,6 +177,7 @@ final class BridgeCoordinator: ObservableObject {
             store: resolvedStore
         )
         self.wasTasksSyncEnabled = resolvedSettings.tasksSyncEnabled
+        self.activeTasksAccountEmail = Self.normalizedEmail(resolvedSettings.gmailAddress)
 
         guard enableBackgroundMonitors else { return }
 
@@ -271,6 +309,9 @@ final class BridgeCoordinator: ObservableObject {
             loginHintEmail: settings.gmailAddress,
             includeTasksScope: includeTasksScope
         )
+        invalidateTasksSyncGenerationAndCancelManualSync()
+        stopTasksBackgroundSync()
+        activeTasksAccountEmail = Self.normalizedEmail(result.email)
         settings.gmailAddress = result.email
         settings.authMethod = .oauth2
         stickyTasksFailure = nil
@@ -297,6 +338,7 @@ final class BridgeCoordinator: ObservableObject {
         if !email.isEmpty {
             KeychainStore.deleteOAuthTokens(for: email)
         }
+        invalidateTasksSyncGenerationAndCancelManualSync()
         stickyTasksFailure = nil
         lastTasksSyncDate = nil
         trackedTasksCount = 0
@@ -336,6 +378,7 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func startMonitoring() {
+        handleTasksAccountChangeIfNeeded()
         let wasPaused = isPaused
         let email = settings.gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !email.isEmpty else {
@@ -772,10 +815,13 @@ final class BridgeCoordinator: ObservableObject {
     // MARK: - Tasks Sync Actions & Scheduling
 
     func handleTasksSyncSettingsChanged() {
+        handleTasksAccountChangeIfNeeded()
+
         let wasEnabled = wasTasksSyncEnabled
         wasTasksSyncEnabled = settings.tasksSyncEnabled
 
         guard settings.tasksSyncEnabled else {
+            invalidateTasksSyncGenerationAndCancelManualSync()
             stickyTasksFailure = nil
             stopTasksBackgroundSync()
             refreshTasksSyncLifecycle()
@@ -783,6 +829,11 @@ final class BridgeCoordinator: ObservableObject {
                 appendLog("Google Tasks → Apple Reminders sync disabled.")
             }
             return
+        }
+
+        if settings.authMethod != .oauth2 {
+            invalidateTasksSyncGenerationAndCancelManualSync()
+            stopTasksBackgroundSync()
         }
 
         if !wasEnabled {
@@ -844,7 +895,16 @@ final class BridgeCoordinator: ObservableObject {
 
     func syncTasksNow() {
         guard prepareManualTasksSync(logIfBlocked: true) else { return }
-        Task { @MainActor [weak self] in
+        manualTasksSyncTask?.cancel()
+        let token = UUID()
+        manualTasksSyncToken = token
+        manualTasksSyncTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.manualTasksSyncToken == token {
+                    self?.manualTasksSyncTask = nil
+                    self?.manualTasksSyncToken = nil
+                }
+            }
             await self?.executeTasksSyncPass(reason: "Manual sync")
         }
     }
@@ -855,6 +915,8 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     private func prepareManualTasksSync(logIfBlocked: Bool) -> Bool {
+        handleTasksAccountChangeIfNeeded()
+
         guard settings.tasksSyncEnabled else {
             refreshTasksSyncLifecycle()
             if logIfBlocked {
@@ -896,20 +958,37 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func resetTasksSyncState() {
-        let email = resetLocalTasksStateAndLog()
-        guard !email.isEmpty else { return }
-        Task { [tasksSyncStore, email] in
-            try? await tasksSyncStore.resetAccountState(for: email)
-        }
+        _ = startResetTasksSyncStateTask()
     }
 
     func performResetTasksSyncState() async {
+        if let resetTask = startResetTasksSyncStateTask() {
+            await resetTask.value
+        }
+    }
+
+    private func startResetTasksSyncStateTask() -> Task<Void, Never>? {
         let email = resetLocalTasksStateAndLog()
-        guard !email.isEmpty else { return }
-        try? await tasksSyncStore.resetAccountState(for: email)
+        guard !email.isEmpty else { return nil }
+        let previousReset = pendingTasksResetTask
+        let token = UUID()
+        let resetTask = Task { @MainActor [weak self, tasksSyncStore, email] in
+            _ = await previousReset?.value
+            try? await tasksSyncStore.resetAccountState(for: email)
+            if self?.pendingTasksResetToken == token {
+                self?.pendingTasksResetTask = nil
+                self?.pendingTasksResetToken = nil
+            }
+        }
+        pendingTasksResetToken = token
+        pendingTasksResetTask = resetTask
+        return resetTask
     }
 
     private func resetLocalTasksStateAndLog() -> String {
+        handleTasksAccountChangeIfNeeded()
+        invalidateTasksSyncGenerationAndCancelManualSync()
+        stopTasksBackgroundSync()
         let email = settings.gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         clearLocalTasksMetadata(summary: settings.tasksSyncEnabled ? "Sync state reset — not synced yet" : "Tasks Sync disabled")
         refreshTasksSyncLifecycle()
@@ -998,6 +1077,11 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     private func refreshTasksSyncLifecycle() {
+        handleTasksAccountChangeIfNeeded()
+        if settings.authMethod != .oauth2 {
+            invalidateTasksSyncGenerationAndCancelManualSync()
+        }
+
         if canRunBackgroundTasksSync {
             let interval = settings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: isLowPowerModeEnabled)
             startOrRescheduleTasksPollTimer(intervalMinutes: interval)
@@ -1018,7 +1102,7 @@ final class BridgeCoordinator: ObservableObject {
         guard settings.authMethod == .oauth2 else {
             return .requiresOAuth
         }
-        if activeSyncPassCount > 0 {
+        if hasActiveCurrentGenerationSyncPass {
             return .syncing
         }
         if isPaused || isSleeping || isPausedForLowPowerMode {
@@ -1117,9 +1201,12 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     private func startObservingRemindersIfNeeded() {
-        guard enableBackgroundMonitors, let eventKitBridge = remindersBridge as? AppleRemindersBridge else {
+        guard !isObservingRemindersChanges,
+              enableBackgroundMonitors,
+              let eventKitBridge = remindersBridge as? AppleRemindersBridge else {
             return
         }
+        isObservingRemindersChanges = true
         eventKitBridge.startObservingStoreChanges { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleRemindersStoreChanged()
@@ -1128,6 +1215,8 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     private func stopObservingRemindersIfNeeded() {
+        guard isObservingRemindersChanges else { return }
+        isObservingRemindersChanges = false
         guard enableBackgroundMonitors, let eventKitBridge = remindersBridge as? AppleRemindersBridge else {
             return
         }
@@ -1160,12 +1249,28 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     private func executeTasksSyncPass(reason: String) async {
-        activeSyncPassCount += 1
+        handleTasksAccountChangeIfNeeded()
+
+        let passGeneration = tasksSyncGeneration
+        let passEmail = Self.normalizedEmail(settings.gmailAddress)
+        let pendingReset = pendingTasksResetTask
+
+        activeSyncPassesByGeneration[passGeneration, default: 0] += 1
         tasksSyncState = .syncing
         lastTasksSyncSummary = summaryText(for: .syncing)
         defer {
-            activeSyncPassCount = max(0, activeSyncPassCount - 1)
-            refreshTasksSyncLifecycle()
+            decrementActiveSyncPass(for: passGeneration)
+            if passGeneration == tasksSyncGeneration {
+                refreshTasksSyncLifecycle()
+            }
+        }
+
+        if let pendingReset {
+            await pendingReset.value
+        }
+
+        guard isTasksSyncPassStillValid(passGeneration: passGeneration, passEmail: passEmail) else {
+            return
         }
 
         let config = TasksSyncConfiguration(
@@ -1175,12 +1280,56 @@ final class BridgeCoordinator: ObservableObject {
         )
 
         do {
-            let result = try await tasksSyncEngine.runSync(config: config)
+            let generationBox = tasksSyncGenerationBox
+            let result = try await tasksSyncEngine.runSync(config: config) {
+                generationBox.current == passGeneration
+            }
+            guard isTasksSyncPassStillValid(passGeneration: passGeneration, passEmail: passEmail) else {
+                return
+            }
             applyTasksSyncResult(result, reason: reason)
         } catch is CancellationError {
             return
         } catch {
+            guard isTasksSyncPassStillValid(passGeneration: passGeneration, passEmail: passEmail) else {
+                return
+            }
             applyTasksSyncError(error)
+        }
+    }
+
+    private func invalidateTasksSyncGenerationAndCancelManualSync() {
+        tasksSyncGeneration += 1
+        _ = tasksSyncGenerationBox.increment()
+        manualTasksSyncTask?.cancel()
+        manualTasksSyncTask = nil
+        manualTasksSyncToken = nil
+    }
+
+    private func handleTasksAccountChangeIfNeeded() {
+        let currentEmail = Self.normalizedEmail(settings.gmailAddress)
+        guard currentEmail != activeTasksAccountEmail else { return }
+        activeTasksAccountEmail = currentEmail
+        invalidateTasksSyncGenerationAndCancelManualSync()
+        stickyTasksFailure = nil
+        resetDisplayedTasksStatsBeforeAccountLoad()
+        stopTasksBackgroundSync()
+    }
+
+    private func isTasksSyncPassStillValid(passGeneration: Int, passEmail: String) -> Bool {
+        !Task.isCancelled
+            && passGeneration == tasksSyncGeneration
+            && settings.tasksSyncEnabled
+            && settings.authMethod == .oauth2
+            && Self.normalizedEmail(settings.gmailAddress) == passEmail
+    }
+
+    private func decrementActiveSyncPass(for generation: Int) {
+        guard let count = activeSyncPassesByGeneration[generation] else { return }
+        if count <= 1 {
+            activeSyncPassesByGeneration.removeValue(forKey: generation)
+        } else {
+            activeSyncPassesByGeneration[generation] = count - 1
         }
     }
 
@@ -1292,12 +1441,20 @@ final class BridgeCoordinator: ObservableObject {
     private func loadInitialTasksSyncMetadataIfNeeded() {
         let email = settings.gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !email.isEmpty else { return }
+        let capturedGeneration = tasksSyncGeneration
+        let pendingReset = pendingTasksResetTask
         Task { @MainActor [weak self, tasksSyncStore, email] in
+            if let pendingReset {
+                await pendingReset.value
+            }
             let state = await tasksSyncStore.loadAccountState(for: email)
             guard let self,
+                  self.tasksSyncGeneration == capturedGeneration,
+                  self.settings.tasksSyncEnabled,
+                  self.settings.authMethod == .oauth2,
                   self.settings.gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(email) == .orderedSame,
                   self.lastTasksSyncDate == nil,
-                  self.activeSyncPassCount == 0 else {
+                  !self.hasActiveCurrentGenerationSyncPass else {
                 return
             }
             self.lastTasksSyncDate = state.lastSuccessfulSyncAt

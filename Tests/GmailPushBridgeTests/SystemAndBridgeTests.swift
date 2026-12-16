@@ -658,6 +658,302 @@ final class SystemAndBridgeTests: XCTestCase {
 
         XCTAssertEqual(seenAuthHeaders, ["Bearer token-alice", "Bearer token-bob"])
     }
+
+    @MainActor
+    private func makeReadyTasksSyncCoordinator(
+        email: String = "alice@gmail.com",
+        googleAPI: CoordinatorMockGoogleTasksAPI,
+        remindersBridge: CoordinatorMockRemindersBridge = CoordinatorMockRemindersBridge(authState: .authorized),
+        store: TasksSyncStore
+    ) throws -> (settings: AppSettings, coordinator: BridgeCoordinator) {
+        _ = try configureMockKeychainWithTasksToken(email: email, includeTasksScope: true)
+        let settings = makeIsolatedSettings()
+        settings.authMethod = .oauth2
+        settings.gmailAddress = email
+        settings.tasksSyncEnabled = true
+
+        let coordinator = BridgeCoordinator(
+            settings: settings,
+            enableBackgroundMonitors: false,
+            googleTasksClient: googleAPI,
+            remindersBridge: remindersBridge,
+            tasksSyncStore: store
+        )
+        coordinator.handleTasksSyncSettingsChanged()
+        return (settings, coordinator)
+    }
+
+    @MainActor
+    private func waitUntilTasksSyncIdle(_ coordinator: BridgeCoordinator, timeoutSeconds: TimeInterval = 2.0) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while coordinator.hasActiveTasksSyncPass {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for active Tasks Sync passes to finish")
+                break
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    @MainActor
+    func testInFlightManualSyncCancelledAndIgnoredWhenDisabled() async throws {
+        let store = makeTempTasksStore()
+        let gate = CoordinatorAsyncGate()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.tasksByList = [
+            "list-1": [GoogleTask(id: "t1", title: "Stale task", status: "needsAction")]
+        ]
+        mockGoogle.onFetchTaskLists = { _ in
+            await gate.enterAndWaitForRelease()
+        }
+        let mockReminders = CoordinatorMockRemindersBridge(authState: .authorized)
+
+        let (settings, coordinator) = try makeReadyTasksSyncCoordinator(
+            googleAPI: mockGoogle,
+            remindersBridge: mockReminders,
+            store: store
+        )
+
+        coordinator.syncTasksNow()
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+
+        settings.tasksSyncEnabled = false
+        coordinator.handleTasksSyncSettingsChanged()
+        XCTAssertEqual(coordinator.tasksSyncState, .disabled)
+        XCTAssertFalse(coordinator.isTasksPollingActive)
+
+        await gate.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        XCTAssertEqual(mockGoogle.observedCancellationAfterFetchLists, [true])
+        XCTAssertEqual(coordinator.tasksSyncState, .disabled)
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertTrue(mockReminders.reminders.isEmpty)
+
+        let diskState = await store.loadAccountState(for: "alice@gmail.com")
+        XCTAssertTrue(diskState.records.isEmpty)
+        XCTAssertNil(diskState.lastSuccessfulSyncAt)
+    }
+
+    @MainActor
+    func testInFlightManualSyncCancelledAndErrorIgnoredOnSignOut() async throws {
+        let store = makeTempTasksStore()
+        let gate = CoordinatorAsyncGate()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.fetchListsError = GoogleTasksError.networkError("dropped")
+        mockGoogle.onFetchTaskLists = { _ in
+            await gate.enterAndWaitForRelease()
+        }
+
+        let (_, coordinator) = try makeReadyTasksSyncCoordinator(
+            googleAPI: mockGoogle,
+            store: store
+        )
+
+        coordinator.syncTasksNow()
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+
+        coordinator.signOutOAuth()
+        XCTAssertEqual(coordinator.tasksSyncState, .needsGoogleTasksAuth)
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertFalse(coordinator.isTasksPollingActive)
+
+        await gate.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        XCTAssertEqual(mockGoogle.observedCancellationAfterFetchLists, [true])
+        XCTAssertEqual(coordinator.tasksSyncState, .needsGoogleTasksAuth)
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+
+        let diskState = await store.loadAccountState(for: "alice@gmail.com")
+        XCTAssertTrue(diskState.records.isEmpty)
+        XCTAssertNil(diskState.lastSuccessfulSyncAt)
+    }
+
+    @MainActor
+    func testInFlightAndQueuedSyncDoNotOverwriteResetState() async throws {
+        let store = makeTempTasksStore()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.tasksByList = [
+            "list-1": [GoogleTask(id: "t1", title: "Initial task", status: "needsAction")]
+        ]
+
+        let (_, coordinator) = try makeReadyTasksSyncCoordinator(
+            googleAPI: mockGoogle,
+            store: store
+        )
+
+        // Baseline sync persists 1 tracked record on disk.
+        await coordinator.performTasksSyncNow(reason: "Baseline")
+        XCTAssertEqual(coordinator.trackedTasksCount, 1)
+        XCTAssertNotNil(coordinator.lastTasksSyncDate)
+
+        // Next sync + queued follow-up pass block in flight.
+        let gate1 = CoordinatorAsyncGate()
+        mockGoogle.tasksByList = [
+            "list-1": [
+                GoogleTask(id: "t1", title: "Initial task", status: "needsAction"),
+                GoogleTask(id: "t2", title: "Second task", status: "needsAction")
+            ]
+        ]
+        mockGoogle.onFetchTaskLists = { callNumber in
+            if callNumber == 2 {
+                await gate1.enterAndWaitForRelease()
+            }
+        }
+
+        coordinator.syncTasksNow()
+        await gate1.waitUntilEntered()
+        let queuedTask = Task {
+            await coordinator.performTasksSyncNow(reason: "Queued follow-up")
+        }
+        let queueDeadline = Date().addingTimeInterval(2.0)
+        while await coordinator.queuedTasksSyncFollowUpCount < 1, Date() < queueDeadline {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let queuedCount = await coordinator.queuedTasksSyncFollowUpCount
+        XCTAssertEqual(queuedCount, 1)
+
+        // Reset via async performResetTasksSyncState() while Pass 1 & queued Pass 2 are in flight.
+        await coordinator.performResetTasksSyncState()
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+
+        await gate1.release()
+        await queuedTask.value
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        XCTAssertEqual(mockGoogle.fetchTaskListsCallCount, 2)
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+
+        let diskStateAfterAsyncReset = await store.loadAccountState(for: "alice@gmail.com")
+        XCTAssertTrue(diskStateAfterAsyncReset.records.isEmpty)
+        XCTAssertNil(diskStateAfterAsyncReset.lastSuccessfulSyncAt)
+
+        // Also test synchronous resetTasksSyncState() while a sync pass is in flight.
+        let gate2 = CoordinatorAsyncGate()
+        mockGoogle.onFetchTaskLists = { callNumber in
+            if callNumber == 3 {
+                await gate2.enterAndWaitForRelease()
+            }
+        }
+
+        coordinator.syncTasksNow()
+        await gate2.waitUntilEntered()
+        coordinator.resetTasksSyncState()
+        await gate2.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        var diskStateAfterSyncReset = await store.loadAccountState(for: "alice@gmail.com")
+        while (!diskStateAfterSyncReset.records.isEmpty || diskStateAfterSyncReset.lastSuccessfulSyncAt != nil),
+              Date() < deadline {
+            try await Task.sleep(nanoseconds: 1_000_000)
+            diskStateAfterSyncReset = await store.loadAccountState(for: "alice@gmail.com")
+        }
+
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+        XCTAssertTrue(diskStateAfterSyncReset.records.isEmpty)
+        XCTAssertNil(diskStateAfterSyncReset.lastSuccessfulSyncAt)
+    }
+
+    @MainActor
+    func testInFlightManualSyncCancelledAndIgnoredOnAccountSwitch() async throws {
+        let store = makeTempTasksStore()
+        let gate = CoordinatorAsyncGate()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.tasksByList = [
+            "list-1": [GoogleTask(id: "t1", title: "Alice task", status: "needsAction")]
+        ]
+        mockGoogle.onFetchTaskLists = { _ in
+            await gate.enterAndWaitForRelease()
+        }
+
+        let (settings, coordinator) = try makeReadyTasksSyncCoordinator(
+            email: "alice@gmail.com",
+            googleAPI: mockGoogle,
+            store: store
+        )
+
+        let bobTokens = OAuthTokenSet(
+            accessToken: "ya29.bob-tasks",
+            refreshToken: "1//refresh-bob",
+            expiresAt: Date().addingTimeInterval(3600),
+            clientId: "123456.apps.googleusercontent.com",
+            clientSecret: "client-secret",
+            grantedScopes: GoogleOAuthManager.mailScopes + [GoogleOAuthManager.tasksScope]
+        )
+        try KeychainStore.saveOAuthTokens(bobTokens, for: "bob@gmail.com")
+
+        coordinator.syncTasksNow()
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+
+        settings.gmailAddress = "bob@gmail.com"
+        coordinator.handleTasksSyncSettingsChanged()
+
+        await gate.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        XCTAssertEqual(mockGoogle.observedCancellationAfterFetchLists, [true])
+        XCTAssertNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.trackedTasksCount, 0)
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+
+        let aliceDiskState = await store.loadAccountState(for: "alice@gmail.com")
+        let bobDiskState = await store.loadAccountState(for: "bob@gmail.com")
+        XCTAssertTrue(aliceDiskState.records.isEmpty)
+        XCTAssertTrue(bobDiskState.records.isEmpty)
+    }
+
+    @MainActor
+    func testPauseMonitoringDoesNotCancelInFlightManualSync() async throws {
+        let store = makeTempTasksStore()
+        let gate = CoordinatorAsyncGate()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.tasksByList = [
+            "list-1": [GoogleTask(id: "t1", title: "Keep running", status: "needsAction")]
+        ]
+        mockGoogle.onFetchTaskLists = { _ in
+            await gate.enterAndWaitForRelease()
+        }
+
+        let (_, coordinator) = try makeReadyTasksSyncCoordinator(
+            googleAPI: mockGoogle,
+            store: store
+        )
+
+        coordinator.syncTasksNow()
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+
+        coordinator.pauseMonitoring()
+        XCTAssertTrue(coordinator.isPaused)
+        XCTAssertFalse(coordinator.isTasksPollingActive)
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+
+        await gate.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+
+        XCTAssertEqual(mockGoogle.observedCancellationAfterFetchLists, [false])
+        XCTAssertEqual(coordinator.trackedTasksCount, 1)
+        XCTAssertNotNil(coordinator.lastTasksSyncDate)
+        XCTAssertEqual(coordinator.tasksSyncState, .paused)
+    }
 }
 
 private final class CoordinatorMockKeychainBackend: KeychainBackend, @unchecked Sendable {
@@ -695,13 +991,68 @@ private final class CoordinatorMockKeychainBackend: KeychainBackend, @unchecked 
     }
 }
 
+private actor CoordinatorAsyncGate {
+    private var hasEntered = false
+    private var enteredWaiter: CheckedContinuation<Void, Never>?
+    private var isReleased = false
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func enterAndWaitForRelease() async {
+        hasEntered = true
+        enteredWaiter?.resume()
+        enteredWaiter = nil
+        if isReleased {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            releaseWaiter = continuation
+        }
+    }
+
+    func waitUntilEntered() async {
+        if hasEntered {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            enteredWaiter = continuation
+        }
+    }
+
+    func release() {
+        isReleased = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
 private final class CoordinatorMockGoogleTasksAPI: GoogleTasksAPI, @unchecked Sendable {
     private let lock = NSLock()
     var lists: [GoogleTaskList] = []
     var tasksByList: [String: [GoogleTask]] = [:]
     var fetchListsError: Error?
+    var onFetchTaskLists: (@Sendable (Int) async -> Void)?
+    private var _fetchTaskListsCallCount = 0
+    private var _observedCancellationAfterFetchLists: [Bool] = []
+
+    var fetchTaskListsCallCount: Int {
+        lock.withLock { _fetchTaskListsCallCount }
+    }
+
+    var observedCancellationAfterFetchLists: [Bool] {
+        lock.withLock { _observedCancellationAfterFetchLists }
+    }
 
     func fetchTaskLists() async throws -> [GoogleTaskList] {
+        let (callNumber, hook) = lock.withLock {
+            _fetchTaskListsCallCount += 1
+            return (_fetchTaskListsCallCount, onFetchTaskLists)
+        }
+        if let hook {
+            await hook(callNumber)
+            lock.withLock {
+                _observedCancellationAfterFetchLists.append(Task.isCancelled)
+            }
+        }
         let (error, snapshot) = lock.withLock { (fetchListsError, lists) }
         if let error { throw error }
         return snapshot
