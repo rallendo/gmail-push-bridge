@@ -523,6 +523,32 @@ final class SystemAndBridgeTests: XCTestCase {
         await coordinator.performTasksSyncNow(reason: "Test unauthorized")
         XCTAssertEqual(coordinator.tasksSyncState, .needsGoogleTasksAuth)
         XCTAssertFalse(coordinator.isTasksPollingActive)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+
+        // 3b. Mid-pass GoogleOAuthError from fetchTasks -> .needsGoogleTasksAuth or .error
+        mockGoogle.fetchListsError = nil
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.fetchTasksError = GoogleOAuthError.noStoredTokens
+        await coordinator.performTasksSyncNow(reason: "Test mid-pass noStoredTokens")
+        XCTAssertEqual(coordinator.tasksSyncState, .needsGoogleTasksAuth)
+        XCTAssertFalse(coordinator.isTasksPollingActive)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+
+        mockGoogle.fetchTasksError = GoogleOAuthError.tokenExchangeFailed("invalid_grant")
+        await coordinator.performTasksSyncNow(reason: "Test mid-pass invalid_grant")
+        XCTAssertEqual(coordinator.tasksSyncState, .needsGoogleTasksAuth)
+        XCTAssertFalse(coordinator.isTasksPollingActive)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+
+        mockGoogle.fetchTasksError = GoogleOAuthError.tokenExchangeFailed("HTTP 503")
+        await coordinator.performTasksSyncNow(reason: "Test mid-pass transient token error")
+        XCTAssertEqual(
+            coordinator.tasksSyncState,
+            .error(GoogleOAuthError.tokenExchangeFailed("HTTP 503").localizedDescription)
+        )
+        XCTAssertTrue(coordinator.isTasksPollingActive)
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+        mockGoogle.fetchTasksError = nil
 
         // 4. AppleRemindersError.targetListNotFound -> .missingTargetList(...)
         mockGoogle.fetchListsError = nil
@@ -954,6 +980,90 @@ final class SystemAndBridgeTests: XCTestCase {
         XCTAssertNotNil(coordinator.lastTasksSyncDate)
         XCTAssertEqual(coordinator.tasksSyncState, .paused)
     }
+
+    @MainActor
+    func testCanSyncTasksNowReflectsEligibilityAndSyncingState() async throws {
+        let store = makeTempTasksStore()
+        let gate = CoordinatorAsyncGate()
+        let mockGoogle = CoordinatorMockGoogleTasksAPI()
+        mockGoogle.lists = [GoogleTaskList(id: "list-1", title: "My Tasks")]
+        mockGoogle.tasksByList = [
+            "list-1": [GoogleTask(id: "t1", title: "Task 1", status: "needsAction")]
+        ]
+        mockGoogle.onFetchTaskLists = { callNumber in
+            if callNumber == 1 {
+                await gate.enterAndWaitForRelease()
+            }
+        }
+        let mockReminders = CoordinatorMockRemindersBridge(authState: .authorized)
+
+        let (settings, coordinator) = try makeReadyTasksSyncCoordinator(
+            googleAPI: mockGoogle,
+            remindersBridge: mockReminders,
+            store: store
+        )
+
+        // Ready (.idle) -> enabled
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+
+        // .syncing -> disabled while in flight
+        coordinator.syncTasksNow()
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.tasksSyncState, .syncing)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+
+        await gate.release()
+        try await waitUntilTasksSyncIdle(coordinator)
+        XCTAssertEqual(coordinator.tasksSyncState, .idle)
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+
+        // .paused -> manual sync still allowed
+        coordinator.pauseMonitoring()
+        XCTAssertEqual(coordinator.tasksSyncState, .paused)
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+        coordinator.startMonitoring()
+
+        // .apiNotEnabled & .missingTargetList -> manual retry allowed
+        mockGoogle.fetchListsError = GoogleTasksError.apiNotEnabled("Disabled")
+        await coordinator.performTasksSyncNow(reason: "API disabled")
+        XCTAssertEqual(coordinator.tasksSyncState, .apiNotEnabled)
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+        mockGoogle.fetchListsError = nil
+
+        settings.targetRemindersListIdentifier = "missing-list"
+        settings.targetRemindersListName = "Missing"
+        coordinator.handleTasksSyncSettingsChanged()
+        XCTAssertEqual(coordinator.tasksSyncState, .missingTargetList("Missing"))
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+        settings.targetRemindersListIdentifier = ""
+        settings.targetRemindersListName = ""
+        coordinator.handleTasksSyncSettingsChanged()
+
+        // .needsRemindersPermission -> disabled
+        mockReminders.authState = .denied
+        coordinator.refreshRemindersLists()
+        XCTAssertEqual(coordinator.tasksSyncState, .needsRemindersPermission)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+        mockReminders.authState = .authorized
+        coordinator.refreshRemindersLists()
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+
+        // .requiresOAuth -> disabled
+        settings.authMethod = .appPassword
+        coordinator.handleTasksSyncSettingsChanged()
+        XCTAssertEqual(coordinator.tasksSyncState, .requiresOAuth)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+        settings.authMethod = .oauth2
+        coordinator.handleTasksSyncSettingsChanged()
+        XCTAssertTrue(coordinator.canSyncTasksNow)
+
+        // .disabled -> disabled
+        settings.tasksSyncEnabled = false
+        coordinator.handleTasksSyncSettingsChanged()
+        XCTAssertEqual(coordinator.tasksSyncState, .disabled)
+        XCTAssertFalse(coordinator.canSyncTasksNow)
+    }
 }
 
 private final class CoordinatorMockKeychainBackend: KeychainBackend, @unchecked Sendable {
@@ -1030,6 +1140,7 @@ private final class CoordinatorMockGoogleTasksAPI: GoogleTasksAPI, @unchecked Se
     var lists: [GoogleTaskList] = []
     var tasksByList: [String: [GoogleTask]] = [:]
     var fetchListsError: Error?
+    var fetchTasksError: Error?
     var onFetchTaskLists: (@Sendable (Int) async -> Void)?
     private var _fetchTaskListsCallCount = 0
     private var _observedCancellationAfterFetchLists: [Bool] = []
@@ -1059,7 +1170,12 @@ private final class CoordinatorMockGoogleTasksAPI: GoogleTasksAPI, @unchecked Se
     }
 
     func fetchTasks(inList listId: String) async throws -> [GoogleTask] {
-        lock.withLock { tasksByList[listId] ?? [] }
+        try lock.withLock {
+            if let fetchTasksError {
+                throw fetchTasksError
+            }
+            return tasksByList[listId] ?? []
+        }
     }
 
     func patchTaskCompletion(listId: String, taskId: String, isCompleted: Bool, completedAt: Date?) async throws -> GoogleTask {

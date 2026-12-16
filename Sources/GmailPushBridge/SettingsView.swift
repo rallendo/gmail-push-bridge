@@ -502,11 +502,12 @@ struct SettingsView: View {
                                     }
                                 }
                             }
-                            .disabled(!canSyncTasksNow)
+                            .disabled(!coordinator.canSyncTasksNow)
 
                             Button("Reset Sync State…") {
                                 confirmResetTasksSyncState()
                             }
+                            .disabled(coordinator.tasksSyncState == .syncing)
                         }
 
                         Text(coordinator.lastTasksSyncSummary)
@@ -691,17 +692,6 @@ struct SettingsView: View {
                 coordinator.handleTasksSyncSettingsChanged()
             }
         )
-    }
-
-    private var canSyncTasksNow: Bool {
-        settings.tasksSyncEnabled
-            && settings.authMethod == .oauth2
-            && settings.hasOAuthTokens
-            && settings.hasGoogleTasksScope
-            && coordinator.remindersAuthState == .authorized
-            && coordinator.tasksSyncState != .needsGoogleTasksAuth
-            && coordinator.tasksSyncState != .syncing
-            && !coordinator.isSigningInWithGoogle
     }
 
     private func remindersListLabel(for list: AppleRemindersListInfo) -> String {

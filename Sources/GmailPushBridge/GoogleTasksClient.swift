@@ -5,10 +5,23 @@ struct GoogleTaskList: Codable, Equatable, Sendable {
     let title: String
     let updated: String?
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case updated
+    }
+
     init(id: String, title: String, updated: String? = nil) {
         self.id = id
         self.title = title
         self.updated = updated
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        updated = try container.decodeIfPresent(String.self, forKey: .updated)
     }
 }
 
@@ -23,6 +36,19 @@ struct GoogleTask: Codable, Equatable, Sendable {
     let parent: String?
     let deleted: Bool?
     let hidden: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case notes
+        case status
+        case due
+        case completed
+        case updated
+        case parent
+        case deleted
+        case hidden
+    }
 
     init(
         id: String,
@@ -46,6 +72,20 @@ struct GoogleTask: Codable, Equatable, Sendable {
         self.parent = parent
         self.deleted = deleted
         self.hidden = hidden
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        notes = try container.decodeIfPresent(String.self, forKey: .notes)
+        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "needsAction"
+        due = try container.decodeIfPresent(String.self, forKey: .due)
+        completed = try container.decodeIfPresent(String.self, forKey: .completed)
+        updated = try container.decodeIfPresent(String.self, forKey: .updated)
+        parent = try container.decodeIfPresent(String.self, forKey: .parent)
+        deleted = try container.decodeIfPresent(Bool.self, forKey: .deleted)
+        hidden = try container.decodeIfPresent(Bool.self, forKey: .hidden)
     }
 }
 
@@ -424,6 +464,8 @@ final class GoogleTasksClient: GoogleTasksAPI, @unchecked Sendable {
         do {
             (data, response) = try await urlSession.data(for: request)
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch {
             throw GoogleTasksError.networkError(error.localizedDescription)

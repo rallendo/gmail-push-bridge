@@ -139,6 +139,7 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
     private let storeLock = NSLock()
     private let observerLock = NSLock()
     private var lazyEventStore: EKEventStore?
+    private var lastEventStoreAuthState: RemindersAuthorizationState?
     private var storeChangedObserver: NSObjectProtocol?
     let echoSuppressor: WriteEchoSuppressor
 
@@ -150,29 +151,43 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
         stopObservingStoreChanges()
     }
 
+    private static func currentAuthorizationState() -> RemindersAuthorizationState {
+        mapAuthorizationStatus(EKEventStore.authorizationStatus(for: .reminder))
+    }
+
     private func withEventStore<T>(_ body: (EKEventStore) throws -> T) rethrows -> T {
+        let currentAuth = Self.currentAuthorizationState()
         storeLock.lock()
         defer { storeLock.unlock() }
         let store: EKEventStore
         if let existing = lazyEventStore {
             store = existing
+            if lastEventStoreAuthState != .authorized && currentAuth == .authorized {
+                store.reset()
+            }
         } else {
             let created = EKEventStore()
             lazyEventStore = created
             store = created
         }
+        lastEventStoreAuthState = currentAuth
         return try body(store)
     }
 
     func authorizationState() -> RemindersAuthorizationState {
-        Self.mapAuthorizationStatus(EKEventStore.authorizationStatus(for: .reminder))
+        let state = Self.currentAuthorizationState()
+        storeLock.lock()
+        if state != .authorized, lazyEventStore != nil {
+            lastEventStoreAuthState = state
+        }
+        storeLock.unlock()
+        return state
     }
 
     func requestAccess() async throws -> RemindersAuthorizationState {
         if #available(macOS 14.0, *) {
             let store = withEventStore { $0 }
             _ = try await store.requestFullAccessToReminders()
-            return authorizationState()
         } else {
             let store = withEventStore { $0 }
             let _: Bool = try await withCheckedThrowingContinuation { continuation in
@@ -184,8 +199,13 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
                     }
                 }
             }
-            return authorizationState()
         }
+
+        let newState = authorizationState()
+        if newState == .authorized {
+            withEventStore { _ in }
+        }
+        return newState
     }
 
     func listWritableReminderLists() -> [AppleRemindersListInfo] {
@@ -318,7 +338,8 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
             if let dueDateYMD {
                 reminder.dueDateComponents = Self.buildDueDateComponents(
                     ymd: dueDateYMD,
-                    preservingTimeFrom: nil
+                    preservingTimeFrom: nil,
+                    calendar: Calendar(identifier: .gregorian)
                 )
             }
 
@@ -366,7 +387,8 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
             case .setYMD(let ymd):
                 if let updatedComponents = Self.buildDueDateComponents(
                     ymd: ymd,
-                    preservingTimeFrom: reminder.dueDateComponents
+                    preservingTimeFrom: reminder.dueDateComponents,
+                    calendar: Calendar(identifier: .gregorian)
                 ) {
                     reminder.dueDateComponents = updatedComponents
                 }
@@ -412,6 +434,10 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
             storeChangedObserver = nil
         }
 
+        guard authorizationState() == .authorized else {
+            return
+        }
+
         let store = withEventStore { $0 }
         storeChangedObserver = NotificationCenter.default.addObserver(
             forName: .EKEventStoreChanged,
@@ -442,7 +468,7 @@ final class AppleRemindersBridge: AppleRemindersProviding, @unchecked Sendable {
     static func buildDueDateComponents(
         ymd: String,
         preservingTimeFrom existing: DateComponents?,
-        calendar: Calendar = .current,
+        calendar: Calendar = Calendar(identifier: .gregorian),
         timeZone: TimeZone = .current
     ) -> DateComponents? {
         let parts = ymd.split(separator: "-", omittingEmptySubsequences: false)

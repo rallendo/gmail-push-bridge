@@ -196,7 +196,6 @@ final class AppSettings: ObservableObject {
             let sanitized = Self.sanitizeTasksSyncIntervalMinutes(tasksSyncIntervalMinutes)
             if tasksSyncIntervalMinutes != sanitized {
                 tasksSyncIntervalMinutes = sanitized
-                return
             }
             defaults.set(sanitized, forKey: Keys.tasksSyncIntervalMinutes)
         }

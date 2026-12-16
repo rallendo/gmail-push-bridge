@@ -448,6 +448,100 @@ final class GoogleTasksClientTests: XCTestCase {
         }
     }
 
+    func testDecodeOmittedOrNullTitleAndStatusOnTasksAndTaskLists() async throws {
+        MockGoogleTasksURLProtocol.setHandler { request in
+            let url = try XCTUnwrap(request.url)
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+
+            let json: String
+            if components.path == "/tasks/v1/users/@me/lists" {
+                json = """
+                {
+                  "items": [
+                    {"id": "list-untitled"},
+                    {"id": "list-null-title", "title": null},
+                    {"id": "list-ok", "title": "Work"}
+                  ]
+                }
+                """
+            } else if components.path == "/tasks/v1/lists/list-1/tasks" {
+                json = """
+                {
+                  "items": [
+                    {"id": "t-deleted", "deleted": true},
+                    {"id": "t-untitled", "status": "needsAction"},
+                    {"id": "t-nulls", "title": null, "status": null},
+                    {"id": "t-normal", "title": "Pay rent", "status": "completed"}
+                  ]
+                }
+                """
+            } else {
+                XCTFail("Unexpected path: \(components.path)")
+                json = "{}"
+            }
+
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(json.utf8))
+        }
+
+        let client = GoogleTasksClient(urlSession: makeMockSession()) { "tok" }
+
+        let lists = try await client.fetchTaskLists()
+        XCTAssertEqual(lists, [
+            GoogleTaskList(id: "list-untitled", title: ""),
+            GoogleTaskList(id: "list-null-title", title: ""),
+            GoogleTaskList(id: "list-ok", title: "Work")
+        ])
+
+        let tasks = try await client.fetchTasks(inList: "list-1")
+        XCTAssertEqual(tasks, [
+            GoogleTask(id: "t-deleted", title: "", status: "needsAction", deleted: true),
+            GoogleTask(id: "t-untitled", title: "", status: "needsAction"),
+            GoogleTask(id: "t-nulls", title: "", status: "needsAction"),
+            GoogleTask(id: "t-normal", title: "Pay rent", status: "completed")
+        ])
+    }
+
+    func testURLErrorCancelledPropagatesAsCancellationError() async {
+        MockGoogleTasksURLProtocol.setHandler { _ in
+            throw URLError(.cancelled)
+        }
+
+        let client = GoogleTasksClient(urlSession: makeMockSession()) { "tok" }
+
+        do {
+            _ = try await client.fetchTaskLists()
+            XCTFail("Expected CancellationError from fetchTaskLists")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        do {
+            _ = try await client.fetchTasks(inList: "list-1")
+            XCTFail("Expected CancellationError from fetchTasks")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        do {
+            _ = try await client.patchTaskCompletion(
+                listId: "list-1",
+                taskId: "task-1",
+                isCompleted: true,
+                completedAt: nil
+            )
+            XCTFail("Expected CancellationError from patchTaskCompletion")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
     private func makeMockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockGoogleTasksURLProtocol.self]

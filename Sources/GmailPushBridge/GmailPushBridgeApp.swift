@@ -105,13 +105,7 @@ struct MenuBarContentView: View {
             Button("Sync Google Tasks Now") {
                 coordinator.syncTasksNow()
             }
-            .disabled(
-                coordinator.tasksSyncState == .syncing
-                    || coordinator.tasksSyncState == .requiresOAuth
-                    || coordinator.tasksSyncState == .needsGoogleTasksAuth
-                    || coordinator.tasksSyncState == .needsRemindersPermission
-                    || coordinator.isSigningInWithGoogle
-            )
+            .disabled(!coordinator.canSyncTasksNow)
         }
 
         Button("Reconnect Gmail IDLE") {

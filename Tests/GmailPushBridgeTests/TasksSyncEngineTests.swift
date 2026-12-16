@@ -906,6 +906,86 @@ final class TasksSyncEngineTests: XCTestCase {
         let state = await store.loadAccountState(for: "user@gmail.com")
         XCTAssertNotNil(state.records["list-1::t1"])
     }
+
+    func testGoogleOAuthErrorsMidPassFromFetchTasksAndPatchCompletionPropagate() async throws {
+        let oauthErrors: [GoogleOAuthError] = [
+            .noStoredTokens,
+            .tokenExchangeFailed("invalid_grant: Token has been expired or revoked.")
+        ]
+
+        // 1. Mid-pass failure in fetchTasks(inList:)
+        for (index, expectedError) in oauthErrors.enumerated() {
+            let google = MockGoogleTasksAPI()
+            google.setLists([
+                GoogleTaskList(id: "list-a", title: "List A"),
+                GoogleTaskList(id: "list-b", title: "List B")
+            ])
+            google.setTasks([
+                GoogleTask(id: "t-a1", title: "Task A1", status: "needsAction")
+            ], forList: "list-a")
+            google.setTasks([
+                GoogleTask(id: "t-b1", title: "Task B1", status: "needsAction")
+            ], forList: "list-b")
+
+            let reminders = MockAppleRemindersBridge()
+            let store = makeTempStore()
+            let engine = TasksSyncEngine(googleClient: google, remindersBridge: reminders, store: store)
+            let config = TasksSyncConfiguration(accountEmail: "oauth-fetch-\(index)@gmail.com")
+
+            _ = try await engine.runSync(config: config)
+
+            google.setTasks([
+                GoogleTask(id: "t-a1", title: "Task A1", status: "needsAction"),
+                GoogleTask(id: "t-a2", title: "Task A2", status: "needsAction")
+            ], forList: "list-a")
+            google.setFetchError(expectedError, forList: "list-b")
+
+            do {
+                _ = try await engine.runSync(config: config)
+                XCTFail("Expected \(expectedError) to propagate from fetchTasks(inList:)")
+            } catch let error as GoogleOAuthError {
+                XCTAssertEqual(error.localizedDescription, expectedError.localizedDescription)
+            }
+
+            XCTAssertEqual(Set(reminders.allReminders().map(\.title)), ["Task A1", "Task A2", "Task B1"])
+            let savedState = await store.loadAccountState(for: config.accountEmail)
+            XCTAssertNotNil(savedState.records["list-a::t-a2"])
+            XCTAssertNotNil(savedState.records["list-b::t-b1"])
+        }
+
+        // 2. Mid-pass failure in patchTaskCompletion(listId:taskId:isCompleted:completedAt:)
+        for (index, expectedError) in oauthErrors.enumerated() {
+            let google = MockGoogleTasksAPI()
+            google.setLists([GoogleTaskList(id: "list-1", title: "Personal")])
+            google.setTasks([
+                GoogleTask(id: "t1", title: "Complete me", status: "needsAction")
+            ], forList: "list-1")
+
+            let reminders = MockAppleRemindersBridge()
+            let store = makeTempStore()
+            let engine = TasksSyncEngine(googleClient: google, remindersBridge: reminders, store: store)
+            let config = TasksSyncConfiguration(accountEmail: "oauth-patch-\(index)@gmail.com")
+
+            _ = try await engine.runSync(config: config)
+            let reminderId = try XCTUnwrap(reminders.allReminders().first?.identifier)
+            _ = try reminders.updateReminder(
+                identifier: reminderId,
+                patch: AppleReminderPatch(isCompleted: true, completionDate: .some(Date()))
+            )
+            google.setPatchError(expectedError)
+
+            do {
+                _ = try await engine.runSync(config: config)
+                XCTFail("Expected \(expectedError) to propagate from patchTaskCompletion")
+            } catch let error as GoogleOAuthError {
+                XCTAssertEqual(error.localizedDescription, expectedError.localizedDescription)
+            }
+
+            let savedState = await store.loadAccountState(for: config.accountEmail)
+            let record = try XCTUnwrap(savedState.records["list-1::t1"])
+            XCTAssertFalse(record.lastSyncedGoogleCompleted)
+        }
+    }
 }
 
 // MARK: - Test Doubles
@@ -950,6 +1030,7 @@ private final class MockGoogleTasksAPI: GoogleTasksAPI, @unchecked Sendable {
     private var tasksByListId: [String: [GoogleTask]] = [:]
     private var fetchErrorsByListId: [String: Error] = [:]
     private var fetchListsError: Error?
+    private var patchError: Error?
     private var _patchCalls: [(listId: String, taskId: String, isCompleted: Bool, completedAt: Date?)] = []
     private var _fetchTaskListsCallCount = 0
     private var _activeFetchListsCount = 0
@@ -1000,6 +1081,12 @@ private final class MockGoogleTasksAPI: GoogleTasksAPI, @unchecked Sendable {
         fetchListsError = error
     }
 
+    func setPatchError(_ error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        patchError = error
+    }
+
     func fetchTaskLists() async throws -> [GoogleTaskList] {
         let (callNumber, hook): (Int, (@Sendable (Int) async -> Void)?) = lock.withLock {
             _fetchTaskListsCallCount += 1
@@ -1038,8 +1125,11 @@ private final class MockGoogleTasksAPI: GoogleTasksAPI, @unchecked Sendable {
         isCompleted: Bool,
         completedAt: Date?
     ) async throws -> GoogleTask {
-        lock.withLock {
+        try lock.withLock {
             _patchCalls.append((listId: listId, taskId: taskId, isCompleted: isCompleted, completedAt: completedAt))
+            if let patchError {
+                throw patchError
+            }
             patchSeq += 1
             let newUpdated = "2026-12-16T20:00:0\(patchSeq).000Z"
             let newStatus = isCompleted ? "completed" : "needsAction"

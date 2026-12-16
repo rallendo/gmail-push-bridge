@@ -247,6 +247,8 @@ actor TasksSyncEngine {
                     throw CancellationError()
                 } catch let error as GoogleTasksError where error.isAuthOrConfigurationError {
                     throw error
+                } catch let error as GoogleOAuthError {
+                    throw error
                 } catch {
                     failedListIDs.insert(list.id)
                     context.listErrors.append(Self.formatListError(list: list, error: error))
@@ -545,6 +547,8 @@ actor TasksSyncEngine {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as GoogleTasksError where error.isAuthOrConfigurationError {
+                throw error
+            } catch let error as GoogleOAuthError {
                 throw error
             } catch {
                 context.listErrors.append(Self.formatListError(list: list, error: error))

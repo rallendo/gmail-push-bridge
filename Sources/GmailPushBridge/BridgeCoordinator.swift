@@ -184,7 +184,9 @@ final class BridgeCoordinator: ObservableObject {
         self.isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         setupClients()
         updateManager.startPeriodicChecks(settings: self.settings)
-        syncRemindersAuthAndListsFromBridgeIfSafe()
+        if self.settings.tasksSyncEnabled {
+            syncRemindersAuthAndListsFromBridgeIfSafe()
+        }
 
         if self.settings.isConfigured {
             startMonitoring()
@@ -1012,6 +1014,13 @@ final class BridgeCoordinator: ObservableObject {
             && settings.authMethod == .oauth2
             && hasValidGoogleTasksCredentials
             && remindersAuthState == .authorized
+    }
+
+    var canSyncTasksNow: Bool {
+        canAttemptManualTasksSync
+            && tasksSyncState != .syncing
+            && tasksSyncState != .needsGoogleTasksAuth
+            && !isSigningInWithGoogle
     }
 
     private var canRunBackgroundTasksSync: Bool {

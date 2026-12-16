@@ -60,6 +60,39 @@ final class AppleRemindersBridgeTests: XCTestCase {
         XCTAssertNil(AppleRemindersBridge.buildDueDateComponents(ymd: "2026-1-5", preservingTimeFrom: nil))
     }
 
+    func testBuildDueDateComponentsDefaultsToGregorianCalendar() throws {
+        let components = try XCTUnwrap(
+            AppleRemindersBridge.buildDueDateComponents(
+                ymd: "2026-12-20",
+                preservingTimeFrom: nil
+            )
+        )
+        XCTAssertEqual(components.calendar?.identifier, .gregorian)
+        XCTAssertEqual(components.year, 2026)
+        XCTAssertEqual(components.month, 12)
+        XCTAssertEqual(components.day, 20)
+        XCTAssertEqual(components.timeZone, .current)
+
+        // 2024 is a leap year in Gregorian, whereas year 2024 in Buddhist (1481 CE) is not
+        XCTAssertNil(
+            AppleRemindersBridge.buildDueDateComponents(
+                ymd: "2024-02-29",
+                preservingTimeFrom: nil,
+                calendar: Calendar(identifier: .buddhist)
+            )
+        )
+        let leapDayComponents = try XCTUnwrap(
+            AppleRemindersBridge.buildDueDateComponents(
+                ymd: "2024-02-29",
+                preservingTimeFrom: nil
+            )
+        )
+        XCTAssertEqual(leapDayComponents.calendar?.identifier, .gregorian)
+        XCTAssertEqual(leapDayComponents.year, 2024)
+        XCTAssertEqual(leapDayComponents.month, 2)
+        XCTAssertEqual(leapDayComponents.day, 29)
+    }
+
     func testWriteEchoSuppressorSuppressesDuringWriteAndCooldown() {
         let suppressor = WriteEchoSuppressor(cooldownSeconds: 3.0)
         let start = Date(timeIntervalSince1970: 1_735_000_000)

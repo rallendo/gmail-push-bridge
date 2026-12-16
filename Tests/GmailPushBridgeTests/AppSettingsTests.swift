@@ -264,4 +264,22 @@ final class AppSettingsTests: XCTestCase {
         lpmSettings.lowPowerModeBehavior = .pauseIdle
         XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true), 5)
     }
+
+    func testTasksSyncIntervalClampsAndPersistsAtRuntime() {
+        let (defaults, _) = makeIsolatedDefaults()
+        let settings = AppSettings(defaults: defaults, startUpdateChecks: false)
+
+        settings.tasksSyncIntervalMinutes = 30
+        XCTAssertEqual(settings.tasksSyncIntervalMinutes, 30)
+        XCTAssertEqual(defaults.integer(forKey: "tasksSyncIntervalMinutes"), 30)
+
+        for invalid in [0, -5, 7, 999] {
+            settings.tasksSyncIntervalMinutes = invalid
+            XCTAssertEqual(settings.tasksSyncIntervalMinutes, 5)
+            XCTAssertEqual(defaults.integer(forKey: "tasksSyncIntervalMinutes"), 5)
+
+            let reloaded = AppSettings(defaults: defaults, startUpdateChecks: false)
+            XCTAssertEqual(reloaded.tasksSyncIntervalMinutes, 5)
+        }
+    }
 }
