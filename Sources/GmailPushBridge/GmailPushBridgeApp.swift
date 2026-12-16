@@ -90,6 +90,9 @@ struct MenuBarContentView: View {
     var body: some View {
         Text("Status: \(coordinator.statusSummaryText)")
         Text("Last Push: \(coordinator.lastTriggerSummary)")
+        if coordinator.settings.tasksSyncEnabled {
+            Text("Tasks: \(coordinator.lastTasksSyncSummary)")
+        }
 
         Divider()
 
@@ -97,6 +100,19 @@ struct MenuBarContentView: View {
             coordinator.triggerManualFetch()
         }
         .keyboardShortcut("r", modifiers: [.command])
+
+        if coordinator.settings.tasksSyncEnabled {
+            Button("Sync Google Tasks Now") {
+                coordinator.syncTasksNow()
+            }
+            .disabled(
+                coordinator.tasksSyncState == .syncing
+                    || coordinator.tasksSyncState == .requiresOAuth
+                    || coordinator.tasksSyncState == .needsGoogleTasksAuth
+                    || coordinator.tasksSyncState == .needsRemindersPermission
+                    || coordinator.isSigningInWithGoogle
+            )
+        }
 
         Button("Reconnect Gmail IDLE") {
             coordinator.reconnectNow()

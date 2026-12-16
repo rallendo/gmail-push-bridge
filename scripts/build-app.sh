@@ -127,6 +127,10 @@ EOF
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>Gmail Push Bridge tells Apple Mail to fetch new messages immediately when Gmail reports new mail via IMAP IDLE.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>Gmail Push Bridge syncs your Google Tasks into your chosen Apple Reminders list and syncs completed reminders back to Google Tasks.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Gmail Push Bridge syncs your Google Tasks into your chosen Apple Reminders list and syncs completed reminders back to Google Tasks.</string>
 </dict>
 </plist>
 EOF

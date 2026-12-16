@@ -12,6 +12,11 @@ struct SettingsView: View {
     @State private var saveFeedback: String?
     @State private var launchAtLogin: Bool = LaunchAgentManager.isEnabled
     @State private var showOAuthSetupGuide: Bool = false
+    @State private var isRequestingRemindersAccess: Bool = false
+    @State private var tasksAuthError: String?
+
+    private static let googleTasksAPILibraryURL = URL(string: "https://console.cloud.google.com/apis/library/tasks.googleapis.com")
+    private static let remindersPrivacySettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders")
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -26,6 +31,7 @@ struct SettingsView: View {
                 statusBanner
                 authGroupBox
                 appleMailSection
+                tasksSyncSection
                 pushFilterSection
                 timingSection
                 updatesSection
@@ -41,6 +47,9 @@ struct SettingsView: View {
         }
         .onAppear {
             launchAtLogin = LaunchAgentManager.isEnabled
+            if settings.tasksSyncEnabled {
+                coordinator.refreshRemindersLists()
+            }
         }
     }
 
@@ -86,6 +95,11 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .onChange(of: settings.authMethod) { _ in
+                    if settings.tasksSyncEnabled {
+                        coordinator.handleTasksSyncSettingsChanged()
+                    }
+                }
 
                 if settings.authMethod == .oauth2 {
                     oauthSectionContent
@@ -376,6 +390,326 @@ struct SettingsView: View {
             Label("Apple Mail Target", systemImage: "envelope.fill")
                 .font(.headline)
         }
+    }
+
+    private var tasksSyncSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Enable Google Tasks → Apple Reminders Sync", isOn: tasksSyncEnabledBinding)
+
+                if settings.tasksSyncEnabled {
+                    if settings.authMethod == .appPassword {
+                        tasksWarningBanner(
+                            "Google Tasks Sync requires Google OAuth 2.0. Switch Gmail Authentication above from App Password to Google OAuth 2.0."
+                        )
+                    } else if !settings.hasGoogleTasksScope || coordinator.tasksSyncState == .needsGoogleTasksAuth {
+                        tasksGoogleAuthBanner
+                    }
+
+                    if coordinator.tasksSyncState == .apiNotEnabled {
+                        tasksWarningCard {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Google Tasks API is not enabled in your Google Cloud project.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let url = Self.googleTasksAPILibraryURL {
+                                        Link("Enable Google Tasks API ↗", destination: url)
+                                            .font(.caption.weight(.medium))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if coordinator.remindersAuthState != .authorized {
+                        tasksRemindersPermissionBanner
+                    }
+
+                    if case .missingTargetList(let name) = coordinator.tasksSyncState {
+                        tasksWarningBanner(
+                            "Selected Reminders list \"\(name)\" was not found. Pick a valid Apple Reminders list or choose \"Default Reminders List\" below."
+                        )
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Target Reminders List:")
+                            .font(.subheadline.weight(.medium))
+
+                        Picker("Target Reminders List", selection: targetRemindersListBinding) {
+                            Text("Default Reminders List").tag("")
+                            ForEach(coordinator.availableRemindersLists) { list in
+                                Text(remindersListLabel(for: list)).tag(list.id)
+                            }
+                            if !settings.targetRemindersListIdentifier.isEmpty,
+                               !coordinator.availableRemindersLists.contains(where: { $0.id == settings.targetRemindersListIdentifier }) {
+                                let fallbackName = settings.targetRemindersListName.isEmpty
+                                    ? settings.targetRemindersListIdentifier
+                                    : settings.targetRemindersListName
+                                Text(coordinator.remindersAuthState == .authorized
+                                     ? "\(fallbackName) (Missing)"
+                                     : fallbackName)
+                                    .tag(settings.targetRemindersListIdentifier)
+                            }
+                        }
+                        .labelsHidden()
+                        .disabled(coordinator.remindersAuthState != .authorized)
+
+                        Button("Refresh") {
+                            coordinator.refreshRemindersLists()
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Poll Interval:")
+                            .font(.subheadline.weight(.medium))
+
+                        Picker("Poll Interval", selection: tasksSyncIntervalBinding) {
+                            ForEach(AppSettings.allowedTasksSyncIntervals, id: \.self) { minutes in
+                                Text("\(minutes) min").tag(minutes)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+
+                        if coordinator.isLowPowerModeEnabled && settings.lowPowerModeBehavior == .reduceActivity {
+                            let effective = settings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true)
+                            if effective != settings.tasksSyncIntervalMinutes {
+                                Text("Low Power: \(effective) min")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Button {
+                                coordinator.syncTasksNow()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if coordinator.tasksSyncState == .syncing {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("Syncing…")
+                                    } else {
+                                        Text("Sync Tasks Now")
+                                    }
+                                }
+                            }
+                            .disabled(!canSyncTasksNow)
+
+                            Button("Reset Sync State…") {
+                                confirmResetTasksSyncState()
+                            }
+                        }
+
+                        Text(coordinator.lastTasksSyncSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        } label: {
+            Label("Google Tasks → Apple Reminders", systemImage: "checklist")
+                .font(.headline)
+        }
+    }
+
+    @ViewBuilder
+    private var tasksGoogleAuthBanner: some View {
+        tasksWarningCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(
+                        coordinator.tasksSyncState == .needsGoogleTasksAuth && settings.hasGoogleTasksScope
+                            ? "Google Tasks authorization expired or lacks permission. Re-authorize to continue syncing."
+                            : "Authorize Google Tasks access so Gmail Push Bridge can sync tasks from your Google account."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 10) {
+                    Button(action: startGoogleTasksAuthFlow) {
+                        HStack(spacing: 6) {
+                            if coordinator.isSigningInWithGoogle {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Waiting for Sign-In…")
+                            } else {
+                                Text("Authorize Google Tasks")
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(coordinator.isSigningInWithGoogle)
+
+                    if let url = Self.googleTasksAPILibraryURL {
+                        Link("Enable Google Tasks API ↗", destination: url)
+                            .font(.caption)
+                    }
+                }
+
+                if let tasksAuthError {
+                    Text(tasksAuthError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tasksRemindersPermissionBanner: some View {
+        tasksWarningCard {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+
+                Text(remindersPermissionMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer()
+
+                switch coordinator.remindersAuthState {
+                case .denied:
+                    Button("Open System Settings…") {
+                        if let url = Self.remindersPrivacySettingsURL {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .controlSize(.small)
+                case .notDetermined:
+                    Button(isRequestingRemindersAccess ? "Requesting…" : "Grant Reminders Access") {
+                        requestRemindersAccess()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isRequestingRemindersAccess)
+                case .restricted, .authorized:
+                    EmptyView()
+                }
+            }
+        }
+    }
+
+    private func tasksWarningBanner(_ message: String) -> some View {
+        tasksWarningCard {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func tasksWarningCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.orange.opacity(0.25), lineWidth: 1)
+            )
+    }
+
+    private var remindersPermissionMessage: String {
+        switch coordinator.remindersAuthState {
+        case .notDetermined:
+            return "Apple Reminders access is required to create and sync reminders."
+        case .denied:
+            return "Apple Reminders access is denied. Enable Gmail Push Bridge in System Settings → Privacy & Security → Reminders, then click Refresh."
+        case .restricted:
+            return "Apple Reminders access is restricted by system policy."
+        case .authorized:
+            return ""
+        }
+    }
+
+    private var tasksSyncEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { settings.tasksSyncEnabled },
+            set: { newValue in
+                guard settings.tasksSyncEnabled != newValue else { return }
+                if !newValue {
+                    tasksAuthError = nil
+                }
+                settings.tasksSyncEnabled = newValue
+                coordinator.handleTasksSyncSettingsChanged()
+            }
+        )
+    }
+
+    private var targetRemindersListBinding: Binding<String> {
+        Binding(
+            get: { settings.targetRemindersListIdentifier },
+            set: { newIdentifier in
+                let resolvedName: String
+                if newIdentifier.isEmpty {
+                    resolvedName = ""
+                } else if let matched = coordinator.availableRemindersLists.first(where: { $0.id == newIdentifier }) {
+                    resolvedName = matched.title
+                } else {
+                    resolvedName = settings.targetRemindersListName
+                }
+                guard settings.targetRemindersListIdentifier != newIdentifier
+                    || settings.targetRemindersListName != resolvedName else {
+                    return
+                }
+                settings.targetRemindersListIdentifier = newIdentifier
+                settings.targetRemindersListName = resolvedName
+                coordinator.handleTasksSyncSettingsChanged()
+            }
+        )
+    }
+
+    private var tasksSyncIntervalBinding: Binding<Int> {
+        Binding(
+            get: { settings.tasksSyncIntervalMinutes },
+            set: { newValue in
+                guard settings.tasksSyncIntervalMinutes != newValue else { return }
+                settings.tasksSyncIntervalMinutes = newValue
+                coordinator.handleTasksSyncSettingsChanged()
+            }
+        )
+    }
+
+    private var canSyncTasksNow: Bool {
+        settings.tasksSyncEnabled
+            && settings.authMethod == .oauth2
+            && settings.hasOAuthTokens
+            && settings.hasGoogleTasksScope
+            && coordinator.remindersAuthState == .authorized
+            && coordinator.tasksSyncState != .needsGoogleTasksAuth
+            && coordinator.tasksSyncState != .syncing
+            && !coordinator.isSigningInWithGoogle
+    }
+
+    private func remindersListLabel(for list: AppleRemindersListInfo) -> String {
+        let trimmedSource = list.sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedSource.isEmpty {
+            return list.title
+        }
+        return "\(list.title) (\(trimmedSource))"
     }
 
     private var pushFilterSection: some View {
@@ -760,6 +1094,7 @@ struct SettingsView: View {
 
     private func startGoogleOAuthFlow() {
         saveFeedback = nil
+        tasksAuthError = nil
         Task {
             do {
                 try await coordinator.signInWithGoogle(clientSecret: oauthClientSecretInput)
@@ -770,6 +1105,50 @@ struct SettingsView: View {
                 saveFeedback = error.localizedDescription
                 coordinator.appendLog("Google OAuth sign-in error: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func startGoogleTasksAuthFlow() {
+        saveFeedback = nil
+        tasksAuthError = nil
+        Task {
+            do {
+                try await coordinator.authorizeGoogleTasks(clientSecret: oauthClientSecretInput)
+                oauthClientSecretInput = ""
+                settings.objectWillChange.send()
+                if settings.hasGoogleTasksScope {
+                    saveFeedback = "Authorized Google Tasks for \(settings.gmailAddress) ✓"
+                } else {
+                    let message = "Google sign-in completed, but Google Tasks permission scope was not granted."
+                    tasksAuthError = message
+                    saveFeedback = message
+                }
+            } catch {
+                tasksAuthError = error.localizedDescription
+                saveFeedback = error.localizedDescription
+                coordinator.appendLog("Google Tasks authorization error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func requestRemindersAccess() {
+        guard !isRequestingRemindersAccess else { return }
+        isRequestingRemindersAccess = true
+        Task {
+            await coordinator.requestRemindersAccess()
+            isRequestingRemindersAccess = false
+        }
+    }
+
+    private func confirmResetTasksSyncState() {
+        let alert = NSAlert()
+        alert.messageText = "Reset Google Tasks Sync State?"
+        alert.informativeText = "This clears local sync mappings and tombstones for the current Gmail account without deleting any Google Tasks or Apple Reminders. The next sync will re-import open Google Tasks."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Reset Sync State")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            coordinator.resetTasksSyncState()
         }
     }
 
@@ -893,7 +1272,10 @@ struct OAuthSetupGuideSheet: View {
                         title: "Enable the Gmail API",
                         description: "Select your project in the top bar, then click Enable.",
                         url: "https://console.cloud.google.com/apis/library/gmail.googleapis.com",
-                        buttonTitle: "Open Gmail API Library ↗"
+                        buttonTitle: "Open Gmail API Library ↗",
+                        optionalNote: "Optional (for Google Tasks → Apple Reminders sync): Also enable the Google Tasks API in the same project.",
+                        optionalUrl: "https://console.cloud.google.com/apis/library/tasks.googleapis.com",
+                        optionalButtonTitle: "Open Google Tasks API Library ↗"
                     )
 
                     guideStep(
@@ -951,7 +1333,10 @@ struct OAuthSetupGuideSheet: View {
         title: String,
         description: String,
         url: String?,
-        buttonTitle: String?
+        buttonTitle: String?,
+        optionalNote: String? = nil,
+        optionalUrl: String? = nil,
+        optionalButtonTitle: String? = nil
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text(number)
@@ -976,6 +1361,24 @@ struct OAuthSetupGuideSheet: View {
                     .buttonStyle(.link)
                     .font(.caption.weight(.medium))
                     .padding(.top, 2)
+                }
+
+                if let optionalNote {
+                    Text(optionalNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 4)
+                }
+
+                if let optionalUrl,
+                   let optionalButtonTitle,
+                   let optionalTargetUrl = URL(string: optionalUrl) {
+                    Button(optionalButtonTitle) {
+                        NSWorkspace.shared.open(optionalTargetUrl)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
                 }
             }
         }

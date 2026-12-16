@@ -29,6 +29,8 @@
 2. Ensure your new **Gmail Push Bridge** project is selected in the top project dropdown.
 3. Click the blue **Enable** button.
 
+> **Optional (for Google Tasks → Apple Reminders sync):** If you plan to enable Google Tasks → Apple Reminders sync in Settings, also open the [Google Tasks API Library page](https://console.cloud.google.com/apis/library/tasks.googleapis.com) in the same project and click **Enable**. Skip this if you only use Gmail mail push notifications.
+
 ---
 
 ### Step 3: Configure the OAuth Consent Screen
