@@ -226,4 +226,132 @@ final class GoogleOAuthTests: XCTestCase {
         let wrongPortParsed = LoopbackCallbackServer.parseHTTPRequest(wrongPortReq, expectedPort: 54321)
         XCTAssertFalse(wrongPortParsed.hostValid)
     }
+
+    func testLegacyOAuthTokenSetDecodesWithoutGrantedScopes() throws {
+        let legacyJSON = """
+        {
+          "accessToken": "ya29.legacy",
+          "refreshToken": "1//legacy-refresh",
+          "expiresAt": 1700000000,
+          "clientId": "legacy-client.apps.googleusercontent.com",
+          "clientSecret": "legacy-secret"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(OAuthTokenSet.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.grantedScopes)
+        XCTAssertFalse(decodedLegacy.hasTasksScope)
+
+        let mailOnlyJSON = """
+        {
+          "accessToken": "ya29.mail",
+          "refreshToken": "1//mail-refresh",
+          "expiresAt": 1700000000,
+          "clientId": "mail-client.apps.googleusercontent.com",
+          "grantedScopes": ["https://mail.google.com/", "email"]
+        }
+        """
+        let decodedMailOnly = try JSONDecoder().decode(OAuthTokenSet.self, from: Data(mailOnlyJSON.utf8))
+        XCTAssertEqual(decodedMailOnly.grantedScopes, ["https://mail.google.com/", "email"])
+        XCTAssertFalse(decodedMailOnly.hasTasksScope)
+
+        let withTasksJSON = """
+        {
+          "accessToken": "ya29.tasks",
+          "refreshToken": "1//tasks-refresh",
+          "expiresAt": 1700000000,
+          "clientId": "tasks-client.apps.googleusercontent.com",
+          "grantedScopes": ["https://mail.google.com/", "https://www.googleapis.com/auth/tasks"]
+        }
+        """
+        let decodedWithTasks = try JSONDecoder().decode(OAuthTokenSet.self, from: Data(withTasksJSON.utf8))
+        XCTAssertEqual(
+            decodedWithTasks.grantedScopes,
+            ["https://mail.google.com/", "https://www.googleapis.com/auth/tasks"]
+        )
+        XCTAssertTrue(decodedWithTasks.hasTasksScope)
+    }
+
+    func testBuildAuthorizationURLScopeSelection() throws {
+        XCTAssertEqual(GoogleOAuthManager.mailScopes, ["https://mail.google.com/", "email"])
+        XCTAssertEqual(GoogleOAuthManager.tasksScope, "https://www.googleapis.com/auth/tasks")
+
+        let mailOnlyURL = try XCTUnwrap(GoogleOAuthManager.buildAuthorizationURL(
+            clientId: "  client-123.apps.googleusercontent.com  ",
+            redirectURI: "http://127.0.0.1:54321/oauth2callback",
+            codeChallenge: "challenge-abc",
+            state: "state-xyz",
+            loginHintEmail: "  alice@gmail.com  ",
+            includeTasksScope: false
+        ))
+        let mailOnlyComponents = try XCTUnwrap(URLComponents(url: mailOnlyURL, resolvingAgainstBaseURL: false))
+        let mailOnlyQuery = Dictionary(
+            uniqueKeysWithValues: (mailOnlyComponents.queryItems ?? []).compactMap { item in
+                item.value.map { (item.name, $0) }
+            }
+        )
+        XCTAssertEqual(mailOnlyComponents.host, "accounts.google.com")
+        XCTAssertEqual(mailOnlyQuery["client_id"], "client-123.apps.googleusercontent.com")
+        XCTAssertEqual(mailOnlyQuery["redirect_uri"], "http://127.0.0.1:54321/oauth2callback")
+        XCTAssertEqual(mailOnlyQuery["scope"], "https://mail.google.com/ email")
+        XCTAssertEqual(mailOnlyQuery["code_challenge"], "challenge-abc")
+        XCTAssertEqual(mailOnlyQuery["code_challenge_method"], "S256")
+        XCTAssertEqual(mailOnlyQuery["state"], "state-xyz")
+        XCTAssertEqual(mailOnlyQuery["login_hint"], "alice@gmail.com")
+        XCTAssertNil(mailOnlyQuery["include_granted_scopes"])
+
+        let withTasksURL = try XCTUnwrap(GoogleOAuthManager.buildAuthorizationURL(
+            clientId: "client-123.apps.googleusercontent.com",
+            redirectURI: "http://127.0.0.1:54321/oauth2callback",
+            codeChallenge: "challenge-abc",
+            state: "state-xyz",
+            loginHintEmail: nil,
+            includeTasksScope: true
+        ))
+        let withTasksComponents = try XCTUnwrap(URLComponents(url: withTasksURL, resolvingAgainstBaseURL: false))
+        let withTasksQuery = Dictionary(
+            uniqueKeysWithValues: (withTasksComponents.queryItems ?? []).compactMap { item in
+                item.value.map { (item.name, $0) }
+            }
+        )
+        let parsedScopes = GoogleOAuthManager.parseScopeString(withTasksQuery["scope"])
+        XCTAssertEqual(
+            Set(parsedScopes ?? []),
+            Set(["https://mail.google.com/", "email", "https://www.googleapis.com/auth/tasks"])
+        )
+        XCTAssertEqual(withTasksQuery["include_granted_scopes"], "true")
+        XCTAssertNil(withTasksQuery["login_hint"])
+    }
+
+    func testParseScopeString() {
+        XCTAssertNil(GoogleOAuthManager.parseScopeString(nil))
+        XCTAssertNil(GoogleOAuthManager.parseScopeString(""))
+        XCTAssertNil(GoogleOAuthManager.parseScopeString("   \t\n  "))
+        XCTAssertEqual(
+            GoogleOAuthManager.parseScopeString("https://mail.google.com/ email"),
+            ["https://mail.google.com/", "email"]
+        )
+        XCTAssertEqual(
+            GoogleOAuthManager.parseScopeString("  https://mail.google.com/   \n https://www.googleapis.com/auth/tasks \t email  "),
+            ["https://mail.google.com/", "https://www.googleapis.com/auth/tasks", "email"]
+        )
+    }
+
+    func testResolveRefreshedScopesPreservesExistingWhenOmitted() {
+        let existing = ["https://mail.google.com/", GoogleOAuthManager.tasksScope, "email"]
+        XCTAssertEqual(
+            GoogleOAuthManager.resolveRefreshedScopes(existing: existing, responseScope: nil),
+            existing
+        )
+        XCTAssertEqual(
+            GoogleOAuthManager.resolveRefreshedScopes(existing: existing, responseScope: "  \n "),
+            existing
+        )
+        XCTAssertEqual(
+            GoogleOAuthManager.resolveRefreshedScopes(
+                existing: ["https://mail.google.com/", "email"],
+                responseScope: "https://mail.google.com/ https://www.googleapis.com/auth/tasks email"
+            ),
+            ["https://mail.google.com/", "https://www.googleapis.com/auth/tasks", "email"]
+        )
+    }
 }

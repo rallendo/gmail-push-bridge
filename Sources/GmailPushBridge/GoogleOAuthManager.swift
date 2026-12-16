@@ -10,6 +10,11 @@ struct OAuthTokenSet: Codable, Sendable, Equatable {
     var expiresAt: Date
     var clientId: String
     var clientSecret: String?
+    var grantedScopes: [String]? = nil
+
+    var hasTasksScope: Bool {
+        grantedScopes?.contains(GoogleOAuthManager.tasksScope) == true
+    }
 
     var isExpiredOrNearExpiry: Bool {
         Date().addingTimeInterval(120) >= expiresAt
@@ -55,12 +60,15 @@ enum GoogleOAuthError: LocalizedError {
 
 actor GoogleOAuthManager {
     static let shared = GoogleOAuthManager()
+    static let mailScopes: [String] = ["https://mail.google.com/", "email"]
+    static let tasksScope = "https://www.googleapis.com/auth/tasks"
 
     private struct TokenResponse: Decodable {
         let access_token: String
         let expires_in: Int
         let refresh_token: String?
         let token_type: String?
+        let scope: String?
     }
 
     private struct TokenErrorResponse: Decodable {
@@ -94,11 +102,60 @@ actor GoogleOAuthManager {
         return nil
     }
 
+    nonisolated static func parseScopeString(_ scope: String?) -> [String]? {
+        guard let scope else { return nil }
+        let parsed = scope
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    nonisolated static func resolveRefreshedScopes(existing: [String]?, responseScope: String?) -> [String]? {
+        parseScopeString(responseScope) ?? existing
+    }
+
+    nonisolated static func buildAuthorizationURL(
+        clientId: String,
+        redirectURI: String,
+        codeChallenge: String,
+        state: String,
+        loginHintEmail: String?,
+        includeTasksScope: Bool
+    ) -> URL? {
+        let trimmedClientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRedirectURI = redirectURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedClientId.isEmpty, !trimmedRedirectURI.isEmpty else { return nil }
+
+        var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        let requestedScopes = includeTasksScope ? (mailScopes + [tasksScope]) : mailScopes
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "client_id", value: trimmedClientId),
+            URLQueryItem(name: "redirect_uri", value: trimmedRedirectURI),
+            URLQueryItem(name: "response_type", value: "code"),
+            // https://mail.google.com/ is required for IMAP XOAUTH2; email lets us auto-fill the Gmail address
+            URLQueryItem(name: "scope", value: requestedScopes.joined(separator: " ")),
+            URLQueryItem(name: "code_challenge", value: codeChallenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "access_type", value: "offline"),
+            URLQueryItem(name: "prompt", value: "consent"),
+            URLQueryItem(name: "state", value: state)
+        ]
+        if includeTasksScope {
+            queryItems.append(URLQueryItem(name: "include_granted_scopes", value: "true"))
+        }
+        if let hint = loginHintEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            queryItems.append(URLQueryItem(name: "login_hint", value: hint))
+        }
+        components.queryItems = queryItems
+        return components.url
+    }
+
     /// Starts the interactive browser OAuth 2.0 + PKCE flow (supports Passkeys / Touch ID in Safari/Chrome).
     func signInWithBrowser(
         clientId: String,
         clientSecret: String?,
-        loginHintEmail: String?
+        loginHintEmail: String?,
+        includeTasksScope: Bool = false
     ) async throws -> OAuthSignInResult {
         let trimmedClientId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedClientId.isEmpty else {
@@ -121,25 +178,15 @@ actor GoogleOAuthManager {
         let redirectURI = "http://127.0.0.1:\(port)/oauth2callback"
 
         // 2. Construct Google OAuth 2.0 Authorization URL
-        var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
-        var queryItems: [URLQueryItem] = [
-            URLQueryItem(name: "client_id", value: trimmedClientId),
-            URLQueryItem(name: "redirect_uri", value: redirectURI),
-            URLQueryItem(name: "response_type", value: "code"),
-            // https://mail.google.com/ is required for IMAP XOAUTH2; email lets us auto-fill the Gmail address
-            URLQueryItem(name: "scope", value: "https://mail.google.com/ email"),
-            URLQueryItem(name: "code_challenge", value: codeChallenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "access_type", value: "offline"),
-            URLQueryItem(name: "prompt", value: "consent"),
-            URLQueryItem(name: "state", value: expectedState)
-        ]
-        if let hint = loginHintEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
-            queryItems.append(URLQueryItem(name: "login_hint", value: hint))
-        }
-        components.queryItems = queryItems
-
-        guard let authURL = components.url else {
+        let requestedScopes = includeTasksScope ? (Self.mailScopes + [Self.tasksScope]) : Self.mailScopes
+        guard let authURL = Self.buildAuthorizationURL(
+            clientId: trimmedClientId,
+            redirectURI: redirectURI,
+            codeChallenge: codeChallenge,
+            state: expectedState,
+            loginHintEmail: loginHintEmail,
+            includeTasksScope: includeTasksScope
+        ) else {
             await callbackSession.stop()
             throw GoogleOAuthError.invalidCallback("Failed to build Google authorization URL")
         }
@@ -186,12 +233,14 @@ actor GoogleOAuthManager {
         // 6. Fetch and verify user's email address from Google UserInfo
         let resolvedEmail = try await fetchUserEmail(accessToken: tokenResponse.access_token)
 
+        let grantedScopes = Self.parseScopeString(tokenResponse.scope) ?? requestedScopes
         let tokenSet = OAuthTokenSet(
             accessToken: tokenResponse.access_token,
             refreshToken: refreshToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(tokenResponse.expires_in)),
             clientId: trimmedClientId,
-            clientSecret: resolvedSecret
+            clientSecret: resolvedSecret,
+            grantedScopes: grantedScopes
         )
 
         try KeychainStore.saveOAuthTokens(tokenSet, for: resolvedEmail)
@@ -225,6 +274,10 @@ actor GoogleOAuthManager {
             if let newRefresh = refreshed.refresh_token, !newRefresh.isEmpty {
                 updatedTokens.refreshToken = newRefresh
             }
+            updatedTokens.grantedScopes = Self.resolveRefreshedScopes(
+                existing: updatedTokens.grantedScopes,
+                responseScope: refreshed.scope
+            )
             try KeychainStore.saveOAuthTokens(updatedTokens, for: key)
             return updatedTokens.accessToken
         }

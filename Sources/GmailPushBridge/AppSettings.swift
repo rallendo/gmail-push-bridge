@@ -42,10 +42,17 @@ final class AppSettings: ObservableObject {
     nonisolated static let defaultIdleRenewalMinutes: Int = 25
     nonisolated static let lowPowerDebounceSeconds: Double = 8.0
     nonisolated static let lowPowerIdleRenewalMinutes: Int = 25
+    nonisolated static let allowedTasksSyncIntervals: [Int] = [1, 2, 5, 10, 15, 30, 60]
+    nonisolated static let defaultTasksSyncIntervalMinutes: Int = 5
+    nonisolated static let lowPowerTasksSyncIntervalMinutes: Int = 15
     nonisolated static let allowedGmailIMAPHosts: Set<String> = [
         "imap.gmail.com",
         "imap.googlemail.com"
     ]
+
+    nonisolated static func sanitizeTasksSyncIntervalMinutes(_ minutes: Int) -> Int {
+        allowedTasksSyncIntervals.contains(minutes) ? minutes : defaultTasksSyncIntervalMinutes
+    }
 
     nonisolated static func isAllowedGmailIMAPEndpoint(host: String, port: UInt16) -> Bool {
         let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -78,6 +85,10 @@ final class AppSettings: ObservableObject {
         static let pushCategoryForums = "pushCategoryForums"
         static let pushImportantOnly = "pushImportantOnly"
         static let automaticallyCheckForUpdates = "automaticallyCheckForUpdates"
+        static let tasksSyncEnabled = "tasksSyncEnabled"
+        static let tasksSyncIntervalMinutes = "tasksSyncIntervalMinutes"
+        static let targetRemindersListIdentifier = "targetRemindersListIdentifier"
+        static let targetRemindersListName = "targetRemindersListName"
     }
 
     @Published var authMethod: GmailAuthMethod {
@@ -174,6 +185,29 @@ final class AppSettings: ObservableObject {
                 UpdateManager.shared.stopPeriodicChecks()
             }
         }
+    }
+
+    @Published var tasksSyncEnabled: Bool {
+        didSet { defaults.set(tasksSyncEnabled, forKey: Keys.tasksSyncEnabled) }
+    }
+
+    @Published var tasksSyncIntervalMinutes: Int {
+        didSet {
+            let sanitized = Self.sanitizeTasksSyncIntervalMinutes(tasksSyncIntervalMinutes)
+            if tasksSyncIntervalMinutes != sanitized {
+                tasksSyncIntervalMinutes = sanitized
+                return
+            }
+            defaults.set(sanitized, forKey: Keys.tasksSyncIntervalMinutes)
+        }
+    }
+
+    @Published var targetRemindersListIdentifier: String {
+        didSet { defaults.set(targetRemindersListIdentifier, forKey: Keys.targetRemindersListIdentifier) }
+    }
+
+    @Published var targetRemindersListName: String {
+        didSet { defaults.set(targetRemindersListName, forKey: Keys.targetRemindersListName) }
     }
 
     init(defaults: UserDefaults = .standard, startUpdateChecks: Bool = true) {
@@ -284,6 +318,22 @@ final class AppSettings: ObservableObject {
         } else {
             self.automaticallyCheckForUpdates = defaults.bool(forKey: Keys.automaticallyCheckForUpdates)
         }
+
+        if defaults.object(forKey: Keys.tasksSyncEnabled) == nil {
+            self.tasksSyncEnabled = false
+        } else {
+            self.tasksSyncEnabled = defaults.bool(forKey: Keys.tasksSyncEnabled)
+        }
+
+        let savedTasksInterval = defaults.integer(forKey: Keys.tasksSyncIntervalMinutes)
+        let sanitizedTasksInterval = Self.sanitizeTasksSyncIntervalMinutes(savedTasksInterval)
+        self.tasksSyncIntervalMinutes = sanitizedTasksInterval
+        if defaults.object(forKey: Keys.tasksSyncIntervalMinutes) != nil && savedTasksInterval != sanitizedTasksInterval {
+            defaults.set(sanitizedTasksInterval, forKey: Keys.tasksSyncIntervalMinutes)
+        }
+
+        self.targetRemindersListIdentifier = defaults.string(forKey: Keys.targetRemindersListIdentifier) ?? ""
+        self.targetRemindersListName = defaults.string(forKey: Keys.targetRemindersListName) ?? ""
     }
 
     func effectiveDebounceSeconds(isLowPowerMode: Bool) -> Double {
@@ -298,6 +348,13 @@ final class AppSettings: ObservableObject {
             return max(idleRenewalMinutes, Self.lowPowerIdleRenewalMinutes)
         }
         return idleRenewalMinutes
+    }
+
+    func effectiveTasksSyncIntervalMinutes(isLowPowerMode: Bool) -> Int {
+        if isLowPowerMode && lowPowerModeBehavior == .reduceActivity {
+            return max(tasksSyncIntervalMinutes, Self.lowPowerTasksSyncIntervalMinutes)
+        }
+        return tasksSyncIntervalMinutes
     }
 
     private var selectedGmailCategories: [(label: String, queryTerm: String)] {
@@ -357,6 +414,12 @@ final class AppSettings: ObservableObject {
         let email = gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !email.isEmpty else { return false }
         return KeychainStore.hasOAuthTokens(for: email)
+    }
+
+    var hasGoogleTasksScope: Bool {
+        let email = gmailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.isEmpty else { return false }
+        return KeychainStore.hasOAuthTasksScope(for: email)
     }
 
     var hasOAuthClientSecret: Bool {

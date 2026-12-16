@@ -122,14 +122,16 @@ final class KeychainStoreTests: XCTestCase {
 
     private func makeSampleTokenSet(
         clientId: String = "123456.apps.googleusercontent.com",
-        clientSecret: String? = "client-secret-xyz"
+        clientSecret: String? = "client-secret-xyz",
+        grantedScopes: [String]? = nil
     ) -> OAuthTokenSet {
         OAuthTokenSet(
             accessToken: "ya29.access",
             refreshToken: "1//refresh",
             expiresAt: Date(timeIntervalSince1970: 2_000_000_000),
             clientId: clientId,
-            clientSecret: clientSecret
+            clientSecret: clientSecret,
+            grantedScopes: grantedScopes
         )
     }
 
@@ -433,6 +435,75 @@ final class KeychainStoreTests: XCTestCase {
         XCTAssertTrue(KeychainStore.hasAppPassword(for: "legacy@gmail.com"))
         XCTAssertTrue(KeychainStore.hasOAuthClientSecret(forClientId: "legacy-client.apps.googleusercontent.com"))
         XCTAssertFalse(KeychainStore.hasOAuthTokens(for: "other@gmail.com"))
+        XCTAssertEqual(backend.counts().readData, 0)
+    }
+
+    @MainActor
+    func testHasOAuthTasksScopePromptFreeAndLegacyManifestCompatibility() throws {
+        // 1. Tokens saved without grantedScopes -> hasOAuthTasksScope is false
+        let mailOnlyTokens = makeSampleTokenSet(grantedScopes: nil)
+        try KeychainStore.saveOAuthTokens(mailOnlyTokens, for: "alice@gmail.com")
+        XCTAssertTrue(KeychainStore.hasOAuthTokens(for: "alice@gmail.com"))
+        XCTAssertFalse(KeychainStore.hasOAuthTasksScope(for: "alice@gmail.com"))
+
+        KeychainStore.clearCacheForTesting()
+        backend.resetCounters()
+        XCTAssertFalse(KeychainStore.hasOAuthTasksScope(for: "  Alice@Gmail.com "))
+        XCTAssertEqual(backend.counts().readData, 0)
+        XCTAssertEqual(backend.counts().readAttributes, 1)
+
+        // 2. Tokens saved with tasksScope -> true without reading Keychain data
+        let tasksTokens = makeSampleTokenSet(
+            grantedScopes: ["https://mail.google.com/", GoogleOAuthManager.tasksScope, "email"]
+        )
+        try KeychainStore.saveOAuthTokens(tasksTokens, for: "alice@gmail.com")
+
+        KeychainStore.clearCacheForTesting()
+        backend.resetCounters()
+
+        XCTAssertTrue(KeychainStore.hasOAuthTasksScope(for: "ALICE@gmail.com"))
+        XCTAssertFalse(KeychainStore.hasOAuthTasksScope(for: "other@gmail.com"))
+        XCTAssertEqual(backend.counts().readData, 0)
+        XCTAssertEqual(backend.counts().readAttributes, 1)
+
+        let suiteName = "com.gmailpushbridge.tasksscope.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let settings = AppSettings(defaults: defaults, startUpdateChecks: false)
+        settings.gmailAddress = "alice@gmail.com"
+        XCTAssertTrue(settings.hasGoogleTasksScope)
+        XCTAssertEqual(backend.counts().readData, 0)
+
+        // 3. Legacy VaultManifest JSON without oauthTasksScopeHashes decodes cleanly with false match
+        let legacyEmailHash = VaultManifest.hashKey("legacy@gmail.com")
+        let legacyManifestJSON = """
+        {
+          "oauthTokenHashes": ["\(legacyEmailHash)"],
+          "oauthTokenClientIdHashes": [],
+          "oauthClientSecretHashes": [],
+          "appPasswordHashes": []
+        }
+        """
+        let decodedLegacyManifest = try JSONDecoder().decode(
+            VaultManifest.self,
+            from: Data(legacyManifestJSON.utf8)
+        )
+        XCTAssertNil(decodedLegacyManifest.oauthTasksScopeHashes)
+        XCTAssertFalse(decodedLegacyManifest.matchesOAuthTasksScope(normalizedEmail: "legacy@gmail.com"))
+
+        KeychainStore.clearCacheForTesting()
+        backend.seedItem(
+            account: KeychainStore.vaultAccountKey,
+            data: Data("{}".utf8),
+            genericData: Data(legacyManifestJSON.utf8)
+        )
+        backend.resetCounters()
+
+        XCTAssertTrue(KeychainStore.hasOAuthTokens(for: "legacy@gmail.com"))
+        XCTAssertFalse(KeychainStore.hasOAuthTasksScope(for: "legacy@gmail.com"))
         XCTAssertEqual(backend.counts().readData, 0)
     }
 }

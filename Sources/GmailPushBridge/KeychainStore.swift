@@ -29,6 +29,7 @@ struct CredentialsVault: Codable, Equatable, Sendable {
 struct VaultManifest: Codable, Equatable, Sendable {
     var salt: String? = nil
     var oauthTokenHashes: Set<String> = []
+    var oauthTasksScopeHashes: Set<String>? = nil
     var oauthTokenClientIdHashes: Set<String> = []
     var oauthClientSecretHashes: Set<String> = []
     var appPasswordHashes: Set<String> = []
@@ -60,6 +61,10 @@ struct VaultManifest: Codable, Equatable, Sendable {
         oauthTokenHashes.contains(Self.hashKey(normalizedEmail, salt: salt))
     }
 
+    func matchesOAuthTasksScope(normalizedEmail: String) -> Bool {
+        oauthTasksScopeHashes?.contains(Self.hashKey(normalizedEmail, salt: salt)) ?? false
+    }
+
     func matchesAppPassword(normalizedEmail: String) -> Bool {
         appPasswordHashes.contains(Self.hashKey(normalizedEmail, salt: salt))
     }
@@ -72,12 +77,18 @@ struct VaultManifest: Codable, Equatable, Sendable {
     static func from(vault: CredentialsVault, salt: String? = nil) -> VaultManifest {
         let resolvedSalt = (salt?.isEmpty == false) ? salt! : generateSalt()
         var manifest = VaultManifest(salt: resolvedSalt)
-        for email in vault.oauthTokens.keys {
+        var tasksScopeHashes: Set<String> = []
+        for (email, token) in vault.oauthTokens {
             let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !normalized.isEmpty {
-                manifest.oauthTokenHashes.insert(hashKey(normalized, salt: resolvedSalt))
+                let hashed = hashKey(normalized, salt: resolvedSalt)
+                manifest.oauthTokenHashes.insert(hashed)
+                if token.hasTasksScope {
+                    tasksScopeHashes.insert(hashed)
+                }
             }
         }
+        manifest.oauthTasksScopeHashes = tasksScopeHashes
         for token in vault.oauthTokens.values {
             let normalizedClientId = token.clientId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let secret = token.clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -440,6 +451,20 @@ private final class VaultStore: @unchecked Sendable {
         }
 
         return hasLegacyItem("oauth_tokens:\(normalized)")
+    }
+
+    func hasOAuthTasksScope(for account: String) -> Bool {
+        let normalized = normalizeKey(account)
+        guard !normalized.isEmpty else { return false }
+
+        switch inspectVaultState() {
+        case .loaded(let vault):
+            return vault.oauthTokens[normalized]?.hasTasksScope == true
+        case .manifest(let manifest):
+            return manifest.matchesOAuthTasksScope(normalizedEmail: normalized)
+        case .existsWithoutManifest, .absent, .error:
+            return false
+        }
     }
 
     func hasAppPassword(for account: String) -> Bool {
@@ -1148,6 +1173,10 @@ struct KeychainStore {
 
     static func hasOAuthTokens(for account: String) -> Bool {
         store.hasOAuthTokens(for: account)
+    }
+
+    static func hasOAuthTasksScope(for account: String) -> Bool {
+        store.hasOAuthTasksScope(for: account)
     }
 
     static func hasAppPassword(for account: String) -> Bool {

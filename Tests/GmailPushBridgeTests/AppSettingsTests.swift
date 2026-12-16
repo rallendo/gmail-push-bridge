@@ -211,4 +211,57 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings.compiledGmailFilterQuery(), "category:primary")
         XCTAssertEqual(settings.activeFilterSummary, "Primary")
     }
+
+    func testTasksSyncDefaultsPersistenceAndLowPowerInterval() {
+        XCTAssertEqual(AppSettings.allowedTasksSyncIntervals, [1, 2, 5, 10, 15, 30, 60])
+        XCTAssertEqual(AppSettings.defaultTasksSyncIntervalMinutes, 5)
+        XCTAssertEqual(AppSettings.lowPowerTasksSyncIntervalMinutes, 15)
+
+        let (defaults, _) = makeIsolatedDefaults()
+        let settings = AppSettings(defaults: defaults, startUpdateChecks: false)
+
+        // Defaults
+        XCTAssertFalse(settings.tasksSyncEnabled)
+        XCTAssertEqual(settings.tasksSyncIntervalMinutes, 5)
+        XCTAssertEqual(settings.targetRemindersListIdentifier, "")
+        XCTAssertEqual(settings.targetRemindersListName, "")
+        XCTAssertFalse(settings.hasGoogleTasksScope)
+
+        // Persistence across reload
+        settings.tasksSyncEnabled = true
+        settings.tasksSyncIntervalMinutes = 30
+        settings.targetRemindersListIdentifier = "rem-list-uuid-1"
+        settings.targetRemindersListName = "Google Tasks"
+
+        let reloaded = AppSettings(defaults: defaults, startUpdateChecks: false)
+        XCTAssertTrue(reloaded.tasksSyncEnabled)
+        XCTAssertEqual(reloaded.tasksSyncIntervalMinutes, 30)
+        XCTAssertEqual(reloaded.targetRemindersListIdentifier, "rem-list-uuid-1")
+        XCTAssertEqual(reloaded.targetRemindersListName, "Google Tasks")
+
+        // Invalid persisted intervals sanitize to 5
+        for invalid in [0, -5, 999, 7] {
+            defaults.set(invalid, forKey: "tasksSyncIntervalMinutes")
+            let sanitized = AppSettings(defaults: defaults, startUpdateChecks: false)
+            XCTAssertEqual(sanitized.tasksSyncIntervalMinutes, 5)
+            XCTAssertEqual(defaults.integer(forKey: "tasksSyncIntervalMinutes"), 5)
+        }
+
+        // Low Power Mode effective interval
+        let lpmSettings = AppSettings(defaults: defaults, startUpdateChecks: false)
+        lpmSettings.tasksSyncIntervalMinutes = 5
+        lpmSettings.lowPowerModeBehavior = .reduceActivity
+        XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: false), 5)
+        XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true), 15)
+
+        lpmSettings.tasksSyncIntervalMinutes = 30
+        XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true), 30)
+
+        lpmSettings.tasksSyncIntervalMinutes = 5
+        lpmSettings.lowPowerModeBehavior = .keepNormal
+        XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true), 5)
+
+        lpmSettings.lowPowerModeBehavior = .pauseIdle
+        XCTAssertEqual(lpmSettings.effectiveTasksSyncIntervalMinutes(isLowPowerMode: true), 5)
+    }
 }
