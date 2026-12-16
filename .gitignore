@@ -31,3 +31,6 @@ token*.json
 *.csr
 *.mobileprovision
 notary*.json
+
+# Superpowers worktrees
+.worktrees/
