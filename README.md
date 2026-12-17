@@ -8,7 +8,7 @@ A lightweight native macOS Menu Bar utility written in Swift that brings **insta
 
 It maintains a persistent, sleep/wake-aware **IMAP `IDLE`** TLS connection to `imap.gmail.com:993` using Apple's `Network.framework`. The instant a new email lands in your Gmail `INBOX`, it triggers Apple Mail to fetch via AppleScript—without opening windows or interrupting your workflow.
 
-Supports both **Sign in with Google (OAuth 2.0 + PKCE / Passkey via `XOAUTH2`)** and **Google App Passwords**.
+Supports both **Sign in with Google (OAuth 2.0 + PKCE / Passkey via `XOAUTH2`)** and **Google App Passwords**, plus opt-in **Google Tasks → Apple Reminders Sync** (pulls open Google Tasks into a chosen Apple Reminders list and syncs completions/uncompletions back via `EventKit`).
 
 ---
 
@@ -22,6 +22,10 @@ Supports both **Sign in with Google (OAuth 2.0 + PKCE / Passkey via `XOAUTH2`)**
 - **[KeychainStore.swift](Sources/GmailPushBridge/KeychainStore.swift)** — Consolidates OAuth 2.0 refresh/access tokens, OAuth client secrets, and App Passwords into a single macOS Keychain vault entry (`com.gmailpushbridge.app`) with in-memory caching and prompt-free attribute checks to minimize Keychain prompts across builds.
 - **[LaunchAgentManager.swift](Sources/GmailPushBridge/LaunchAgentManager.swift)** — Optional one-click **Start at Login** toggle (`~/Library/LaunchAgents/com.gmailpushbridge.app.plist`).
 - **[UpdateManager.swift](Sources/GmailPushBridge/UpdateManager.swift)** — Automatic background update checker and updater powered by GitHub Releases. Validates HTTPS GitHub origins and redirect targets against traversal, enforces streaming SHA-256 archive verification (with size limits), and requires Apple Developer ID code-signature pinning (`SecStaticCodeCheckValidity` + Team ID check) with root-staged re-verification before automatic installation (falling back to opening GitHub Releases for manual download on ad-hoc builds).
+- **[GoogleTasksClient.swift](Sources/GmailPushBridge/GoogleTasksClient.swift)** — Zero-dependency Google Tasks REST API v1 client (`URLSession`) with paginated list/task fetching, resilient decoding, UTC date parsing, explicit `completed: null` reopening, and API error classification.
+- **[AppleRemindersBridge.swift](Sources/GmailPushBridge/AppleRemindersBridge.swift)** — Native `EventKit` wrapper with macOS 13/14+ Reminders authorization, Gregorian due-date preservation, and `.EKEventStoreChanged` write-echo suppression.
+- **[TasksSyncStore.swift](Sources/GmailPushBridge/TasksSyncStore.swift)** — Per-account atomic JSON state store (`0600`) tracking Google Task ↔ Apple Reminder mappings, tombstones, and reset epochs.
+- **[TasksSyncEngine.swift](Sources/GmailPushBridge/TasksSyncEngine.swift)** — Serialized, coalesced reconciliation engine pulling open Google Tasks into a target Apple Reminders list and syncing completions/uncompletions bidirectionally.
 
 ---
 
